@@ -20,8 +20,7 @@ env:
 
 jobs:
   prepare:
-    runs-on:
-      group: on-prem
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       ghcr_image: ${{ steps.ghcr.outputs.image }}
@@ -51,13 +50,13 @@ jobs:
         include:
         - platform: linux/amd64
           arch: amd64
+          runner: ubuntu-24.04
         - platform: linux/arm64
           arch: arm64
-    # Both legs run on the same on-prem group (amd64 hardware). The arm64
-    # leg cross-builds under QEMU; legs run in parallel on separate runners,
-    # so wall-clock is max(amd64, arm64) instead of sum.
-    runs-on:
-      group: on-prem
+          runner: ubuntu-24.04-arm
+    # GitHub-hosted, as this repository is public: each leg builds natively on
+    # its own architecture, in parallel, so no QEMU emulation is needed.
+    runs-on: ${{ matrix.runner }}
     steps:
     - name: Git Checkout
       uses: actions/checkout@v6
@@ -68,9 +67,6 @@ jobs:
         registry: ${{ vars.OCI_REGISTRY }}
         username: ${{ secrets.OCI_REGISTRY_HARBOR_LOGIN }}
         password: ${{ secrets.OCI_REGISTRY_HARBOR_SECRET }}
-
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
@@ -167,8 +163,7 @@ jobs:
 
   merge:
     needs: [prepare, build]
-    runs-on:
-      group: on-prem
+    runs-on: ubuntu-24.04
     steps:
     - name: Download all digests
       uses: actions/download-artifact@v4

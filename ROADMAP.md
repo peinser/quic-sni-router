@@ -16,7 +16,6 @@ What's planned, why it's worth doing, and what would block someone from picking 
 - **io_uring fast path, done properly**. The earlier synchronous io_uring path was strictly slower than `recvmmsg`/`sendmmsg` and got removed. A real rewrite uses multishot recv (`IORING_RECV_MULTISHOT`), registered buffers, and zero-copy send. Worth doing once we have benchmarks that show user-space lookup is no longer the bottleneck.
 - **Offload benchmarking**. GRO with 64 KiB receive slots and same-destination GSO batches are implemented with fallback. Measure throughput, loss, and p99 on physical NICs and virtual networking before claiming a specific speedup.
 - **HostName / SAN map per route**. SNIs are matched as-is today. For deployments with many SAN-aliased hostnames behind one backend, a `aliases: [a, b, c]` field would avoid repetition.
-- **Native multi-arch image builds (no QEMU)**. The image workflow currently cross-builds arm64 under QEMU. With on-prem arm64 runners + the matrix-and-merge pattern (which we had in an intermediate revision), the arm64 build runs natively at ~3× the speed.
 - **Helm `ServiceMonitor` + HPA templates**. Depends on the metrics endpoint above. Add an opt-in `serviceMonitor.enabled` and an HPA targeting `datagrams_in` rate.
 - **Helm chart-test container**. Add `templates/tests/test-connection.yaml` so `helm test` does a basic post-install QUIC handshake against the rendered Service.
 

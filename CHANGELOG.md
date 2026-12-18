@@ -47,6 +47,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed (packaging)
 
+- **The arm64 image is built natively instead of under QEMU.** The image and chart publishing jobs run on GitHub-hosted runners, with the arm64 leg on `ubuntu-24.04-arm`, so arm64 is no longer cross-built under emulation.
 - **Container images are published to GitHub Container Registry.** The image workflow still builds per-arch images by digest into the on-prem registry and assembles the multi-arch manifests there, then copies the finished manifests to `ghcr.io/<owner>/quic-sni-router` in the same `imagetools create` invocation. Both registries carry the same `<version>-<sha>` and `<version>-<sha>-debug` tags; pushes to `main` additionally get `latest` and `latest-debug`. GHCR is the public location and is now the default in the Helm chart (`image.repository`) and in `make docker-build` (`IMAGE_REPO`).
 - **`docker/Dockerfile` and `tests/e2e/http3/Dockerfile` take a `BASE_IMAGE` build argument**, defaulting to the public `docker.io/library/ubuntu:24.04` and `docker.io/library/python:3.12-slim`. CI overrides the production image's base with the on-prem pull-through mirror. This makes both images buildable outside the Peinser network, and lets the `docker-e2e` and `loadtest` CI jobs drop their registry login so they can run on pull requests from forks.
 
