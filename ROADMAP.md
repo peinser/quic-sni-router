@@ -5,9 +5,8 @@ What's planned, why it's worth doing, and what would block someone from picking 
 ## Near term (0.x)
 
 - **CID-aware router-worker steering**. QUIC-LB draft-21 wire decoding, configuration rotation, and per-configuration backend/worker endpoint mappings are implemented; see [docs/quic-lb.md](docs/quic-lb.md). Steering between router processes still needs an initial-handshake dispatch and worker-ownership design. Neither shared flow state nor seamless worker replacement follows from CID decoding alone.
-- **Metrics endpoint (Prometheus exposition format)**. Dataplane counters are populated and available through SIGUSR1 and shutdown logs. An admin HTTP endpoint would enable `ServiceMonitor` and HPA integration.
 - **Periodic backend DNS re-resolve**. Today resolution happens at startup and on config reload; an IP change behind a stable hostname requires a kick. A 60s re-resolver that swaps the route's `backend_addr` atomically would close this gap. Watch out for race with the hot-reload path — the new periodic re-resolver should call into the runtime module, not edit the route table directly.
-- **Per-source rate limit**. CPU-DoS shield independent of upstream BCP 38. Token bucket per `/24` (or `/64` for v6), bounded LRU map. Drop Initials over budget before HKDF/AES. Default: very generous (e.g., 1000 Initials/s per /24).
+- **Larger pending-ClientHello table**. Only 64 multi-datagram ClientHellos can be reassembled at once, so a distributed flood of incomplete ones can disrupt new post-quantum handshakes. Needs a memory budget and an eviction rule that favours sources with few pending entries.
 - **Wildcard / suffix SNI routes**. `*.example.com` → backend. Compile-time: change route lookup from exact `strcmp` to a two-pass (exact, then longest suffix). Bounded cost since route count is ≤ 1024.
 - **Fallback / catch-all route**. Today, no-route SNIs are dropped. An optional `default:` route would let operators front a generic backend or a "you've reached an unknown service" responder.
 
@@ -16,7 +15,7 @@ What's planned, why it's worth doing, and what would block someone from picking 
 - **io_uring fast path, done properly**. The earlier synchronous io_uring path was strictly slower than `recvmmsg`/`sendmmsg` and got removed. A real rewrite uses multishot recv (`IORING_RECV_MULTISHOT`), registered buffers, and zero-copy send. Worth doing once we have benchmarks that show user-space lookup is no longer the bottleneck.
 - **Offload benchmarking**. GRO with 64 KiB receive slots and same-destination GSO batches are implemented with fallback. Measure throughput, loss, and p99 on physical NICs and virtual networking before claiming a specific speedup.
 - **HostName / SAN map per route**. SNIs are matched as-is today. For deployments with many SAN-aliased hostnames behind one backend, a `aliases: [a, b, c]` field would avoid repetition.
-- **Helm `ServiceMonitor` + HPA templates**. Depends on the metrics endpoint above. Add an opt-in `serviceMonitor.enabled` and an HPA targeting `datagrams_in` rate.
+- **Helm `ServiceMonitor` + HPA templates**. Add an opt-in `serviceMonitor.enabled` and an HPA targeting the rate of `qsr_received_total`.
 - **Helm chart-test container**. Add `templates/tests/test-connection.yaml` so `helm test` does a basic post-install QUIC handshake against the rendered Service.
 
 ## Longer term / speculative

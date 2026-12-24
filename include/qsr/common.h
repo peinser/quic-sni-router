@@ -24,7 +24,8 @@
 #define QSR_ROUTE_BUCKETS 2048U
 /* A transparent route can index two backend addresses, one per family. */
 #define QSR_BACKEND_BUCKETS 4096U
-#define QSR_MAX_SESSIONS_DEFAULT 100000U
+#define QSR_MAX_SESSIONS_DEFAULT 250000U
+#define QSR_MAX_INITIALS_PER_SOURCE_DEFAULT 2000U
 #define QSR_MAX_HOSTNAME_LEN 255U
 #define QSR_MAX_ADDR_LEN 255U
 #define QSR_MAX_LISTEN_ADDR_LEN 64U
@@ -37,7 +38,7 @@
  * stored 1- or 2-byte CID would let a packet from anywhere false-match at
  * non-trivial rates (≈ N_sessions / 256^len per try). 8 is the value
  * RFC 9000 §17.2 says servers SHOULD use, and per-try probability at len=8
- * with a 100K-session table is ~5e-15.
+ * with a 250K-session table is ~1e-14.
  *
  * Short CIDs from the long header (used for pair-key rebinding lookup,
  * which compares full-length keys, no iteration) are unaffected by this

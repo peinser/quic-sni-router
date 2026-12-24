@@ -49,25 +49,80 @@ static void test_put_get_roundtrip(void) {
   ASSERT_TRUE(!fd_is_open(fd));
 }
 
-static void test_put_existing_tuple_replaces_fd(void) {
+static void test_put_same_backend_replaces_fd(void) {
   qsr_flow_table_t table;
   ASSERT_TRUE(qsr_flow_table_init(&table, 4U) == QSR_OK);
 
   struct sockaddr_storage client = make_v4(0x0100007fU, 50000U);
-  struct sockaddr_storage backend_a = make_v4(0x0200007fU, 8443U);
-  struct sockaddr_storage backend_b = make_v4(0x0300007fU, 8444U);
+  struct sockaddr_storage backend = make_v4(0x0200007fU, 8443U);
   const int fd_a = make_fd();
   const int fd_b = make_fd();
   const qsr_flow_t *flow =
-      qsr_flow_table_put(&table, &client, sizeof(struct sockaddr_in), &backend_a, sizeof(struct sockaddr_in), fd_a, 1);
+      qsr_flow_table_put(&table, &client, sizeof(struct sockaddr_in), &backend, sizeof(struct sockaddr_in), fd_a, 1);
   ASSERT_TRUE(flow != nullptr);
-  const qsr_flow_t *updated =
-      qsr_flow_table_put(&table, &client, sizeof(struct sockaddr_in), &backend_b, sizeof(struct sockaddr_in), fd_b, 2);
-  ASSERT_TRUE(updated == flow);
-  ASSERT_TRUE(table.count == 1U);
-  ASSERT_TRUE(flow->fd == fd_b);
-  ASSERT_TRUE(!fd_is_open(fd_a));
-  ASSERT_TRUE(memcmp(&flow->backend_addr, &backend_b, sizeof(struct sockaddr_in)) == 0);
+  ASSERT_TRUE(qsr_flow_table_put(&table, &client, sizeof(struct sockaddr_in), &backend, sizeof(struct sockaddr_in),
+                                 fd_b, 2) == flow);
+  ASSERT_TRUE(table.count == 1U && flow->fd == fd_b && !fd_is_open(fd_a));
+
+  qsr_flow_table_free(&table);
+}
+
+/* A second backend for one client tuple gets its own flow and leaves the first alone. */
+static void test_sibling_flows(void) {
+  qsr_flow_table_t table;
+  ASSERT_TRUE(qsr_flow_table_init(&table, 4U) == QSR_OK);
+  const socklen_t len = sizeof(struct sockaddr_in);
+  struct sockaddr_storage client = make_v4(0x0100007fU, 50000U);
+  struct sockaddr_storage backends[3];
+  const qsr_flow_t *flows[2];
+  for (uint16_t i = 0U; i < 3U; i++) {
+    backends[i] = make_v4(0x0200007fU, (uint16_t)(8443U + i));
+  }
+  for (size_t i = 0U; i < 2U; i++) {
+    flows[i] = qsr_flow_table_put(&table, &client, len, &backends[i], len, make_fd(), 1);
+    ASSERT_TRUE(flows[i] != nullptr);
+  }
+  ASSERT_TRUE(table.count == 2U && flows[0] != flows[1]);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[0]);
+  for (size_t i = 0U; i < 2U; i++) {
+    ASSERT_TRUE(qsr_flow_table_get_backend(&table, &client, len, &backends[i], len) == flows[i]);
+  }
+  /* No room for a third: the caller has to remove one first, and keeps its fd. */
+  const int third = make_fd();
+  ASSERT_TRUE(qsr_flow_table_put(&table, &client, len, &backends[2], len, third, 1) == nullptr && fd_is_open(third));
+  (void)close(third);
+
+  qsr_flow_table_promote(&table, flows[1]);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[1]);
+  /* Removing the primary leaves the other one reachable, as the primary. */
+  qsr_flow_table_remove(&table, flows[1]);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[0] && flows[0]->sibling == 0U);
+  qsr_flow_table_remove(&table, flows[0]);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == nullptr && table.count == 0U);
+
+  qsr_flow_table_free(&table);
+}
+
+/* Unvalidated flows expire sooner, and are evicted before a validated flow with more time left. */
+static void test_unvalidated_flows_go_first(void) {
+  qsr_flow_table_t table;
+  ASSERT_TRUE(qsr_flow_table_init(&table, 4U) == QSR_OK);
+  table.idle_timeout_seconds = 60;
+  const socklen_t len = sizeof(struct sockaddr_in);
+  struct sockaddr_storage backend = make_v4(0x0200007fU, 8443U);
+  struct sockaddr_storage established = make_v4(0x0100007fU, 50000U);
+  struct sockaddr_storage spoofed = make_v4(0x0100007fU, 50001U);
+  qsr_flow_t *flow = qsr_flow_table_put(&table, &established, len, &backend, len, make_fd(), 100);
+  ASSERT_TRUE(flow != nullptr);
+  flow->validated = true;
+  ASSERT_TRUE(qsr_flow_table_put(&table, &spoofed, len, &backend, len, make_fd(), 120) != nullptr);
+  ASSERT_TRUE(qsr_flow_table_evict_oldest(&table) == 1U);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &established, len) == flow);
+  ASSERT_TRUE(qsr_flow_table_put(&table, &spoofed, len, &backend, len, make_fd(), 120) != nullptr);
+  ASSERT_TRUE(qsr_flow_table_expire_incremental(&table, 129, 4U) == 0U);
+  ASSERT_TRUE(qsr_flow_table_expire_incremental(&table, 130, 4U) == 1U);
+  ASSERT_TRUE(qsr_flow_table_get(&table, &established, len) == flow);
+  ASSERT_TRUE(qsr_flow_table_expire_incremental(&table, 160, 4U) == 1U && table.count == 0U);
 
   qsr_flow_table_free(&table);
 }
@@ -154,11 +209,12 @@ static void test_expire_incremental_respects_budget(void) {
     ASSERT_TRUE(qsr_flow_table_put(&table, &client, sizeof(struct sockaddr_in), &backend, sizeof(struct sockaddr_in),
                                    make_fd(), 0) != nullptr);
   }
+  table.idle_timeout_seconds = 10;
   /* All idle at t=100 with timeout 10; budget 4 expires at most 4 per call. */
-  const size_t first = qsr_flow_table_expire_incremental(&table, 100, 10, 4U);
+  const size_t first = qsr_flow_table_expire_incremental(&table, 100, 4U);
   ASSERT_TRUE(first == 4U);
   ASSERT_TRUE(table.count == 4U);
-  const size_t second = qsr_flow_table_expire_incremental(&table, 100, 10, 8U);
+  const size_t second = qsr_flow_table_expire_incremental(&table, 100, 8U);
   ASSERT_TRUE(second == 4U);
   ASSERT_TRUE(table.count == 0U);
 
@@ -267,7 +323,8 @@ static void test_close_callback_reasons(void) {
   /* Idle expiry. */
   ASSERT_TRUE(qsr_flow_table_put(&table, &c1, sizeof(struct sockaddr_in), &backend, sizeof(struct sockaddr_in),
                                  make_fd(), 1) != nullptr);
-  ASSERT_TRUE(qsr_flow_table_expire_incremental(&table, 100, 10, 2U) == 1U);
+  table.idle_timeout_seconds = 10;
+  ASSERT_TRUE(qsr_flow_table_expire_incremental(&table, 100, 2U) == 1U);
   ASSERT_TRUE(capture.calls == 2U);
   ASSERT_TRUE(capture.last_reason == QSR_FLOW_CLOSE_IDLE);
 
@@ -309,7 +366,9 @@ static void test_invalid_arguments_rejected(void) {
 
 void test_flow_table(void) {
   test_put_get_roundtrip();
-  test_put_existing_tuple_replaces_fd();
+  test_put_same_backend_replaces_fd();
+  test_sibling_flows();
+  test_unvalidated_flows_go_first();
   test_remove_closes_fd_and_unlinks();
   test_full_table_evicts_oldest();
   test_removal_preserves_probe_chains();

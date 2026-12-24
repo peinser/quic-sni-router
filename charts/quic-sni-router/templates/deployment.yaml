@@ -60,6 +60,11 @@ spec:
               # service.port -> this named port.
               containerPort: {{ include "quic-sni-router.containerPort" . }}
               protocol: UDP
+            {{- with include "quic-sni-router.metricsPort" . }}
+            - name: metrics
+              containerPort: {{ . }}
+              protocol: TCP
+            {{- end }}
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           resources:
@@ -82,10 +87,23 @@ spec:
           {{- with .Values.livenessProbe }}
           livenessProbe:
             {{- toYaml . | nindent 12 }}
+          {{- else }}
+          {{- if include "quic-sni-router.metricsPort" . }}
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 6
+          {{- end }}
           {{- end }}
           {{- with .Values.readinessProbe }}
           readinessProbe:
             {{- toYaml . | nindent 12 }}
+          {{- else }}
+          {{- if include "quic-sni-router.metricsPort" . }}
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 5
+          {{- end }}
           {{- end }}
       volumes:
         - name: config

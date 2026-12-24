@@ -36,7 +36,7 @@ for config in cases:
     manifest = next(doc for doc in yaml.safe_load_all(result.stdout)
                     if doc["kind"] == "ConfigMap")
     router = yaml.safe_load(manifest["data"]["router.yaml"])
-    for field in ("routes", "cidEncoding", "quicLb"):
+    for field in ("routes", "quicLb"):
         assert router.get(field) == config.get(field), (field, router, config)
     assert router["listen"]["udp"] and router["sessions"]["maxSessions"] > 0
 
@@ -93,11 +93,7 @@ text = notes(transparent, service={"type": "ClusterIP"})
 assert "WARNING: config.listen.transparent=true." in text and "externalTrafficPolicy to Local" not in text, text
 assert "WARNING: config.listen.transparent" not in notes(plain)
 
-result = render({**cases[1], "cidEncoding": {"key": key}})
-assert result.returncode != 0 and "schema" in result.stderr, result.stderr
-
 for config in (
-    {"cidEncoding": {"key": key}},
     {"quicLb": {"configurations": [
         {"id": 0, "serverIdLength": 3, "nonceLength": 4, "key": key},
     ]}},

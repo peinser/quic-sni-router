@@ -33,7 +33,7 @@ static bool bench_route_lookup(void) {
     char host[64];
     (void)snprintf(sni, sizeof(sni), "rvr-%zu.flightdeck.example.com", i);
     (void)snprintf(host, sizeof(host), "127.0.0.%zu", (i % 250U) + 1U);
-    (void)qsr_route_table_add(&table, sni, host, 8443U, 0U);
+    (void)qsr_route_table_add(&table, sni, host, 8443U);
   }
   char names[256][64];
   for (size_t i = 0; i < 256; i++) {

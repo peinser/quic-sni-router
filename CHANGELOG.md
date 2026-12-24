@@ -4,6 +4,33 @@ All notable changes to this project are documented in this file. The format foll
 
 ## [Unreleased]
 
+### Breaking changes
+
+- Removed `cidEncoding`, the route field `serverId`, and `docs/cid-routing.md`. A configuration that still contains them is rejected. Use `quicLb` with `quicLbServerIds` instead; backends must issue QUIC-LB connection IDs.
+- `sessions.maxInitialsPerSource` limits new-connection packets to 2000 per second per IPv4 /24 or IPv6 /64 by default. Clients behind one proxy, NAT or Kubernetes node address (`externalTrafficPolicy: Cluster`) share that budget. Raise it, or set `0` to disable the limit.
+- The default `sessions.maxSessions` rises from 100000 to 250000, and memory use with it: about 50 MiB idle, about 240 MiB in a test with 58,000 flows.
+- Outside transparent mode, flow capacity is limited to 90% of `net.ipv4.ip_local_port_range`. Widen the range to use a larger `maxSessions`.
+- A flow expires after 10 seconds without client packets, instead of `idleTimeout`, until the client has used a connection ID chosen by its backend.
+- A new backend on a client tuple no longer replaces the existing flow at once; both flows run side by side.
+- With `quicLb`, a fresh Initial is routed by SNI even if its random connection ID decodes to an assigned server ID.
+- The `SIGUSR1` counter line has new keys. `draining` is now `drain_drops`.
+- Helm: the metrics port (9090/TCP) is on by default, with liveness and readiness probes on `/healthz` and a matching NetworkPolicy rule. Pods set the safe sysctl `net.ipv4.ip_local_port_range`, and the memory request and limit rise to 128Mi and 512Mi. Values containing `config.cidEncoding` or a route `serverId` are rejected.
+
+### Flow protection and capacity
+
+- A single Initial with a spoofed source address can no longer redirect the connection that uses that address. See "Several backends on one client UDP tuple" in the README for the remaining limits.
+- Two QUIC connections from one client socket can now use two different backends.
+- Under table pressure, flows closest to their own expiry are evicted first, so unvalidated flows go before established ones.
+
+### Metrics
+
+- Added `metrics.listen` (Linux): Prometheus counters on `/metrics` and a health check on `/healthz`. Dropped packets are counted by reason.
+
+### Benchmarks and fuzzing
+
+- `make benchmark` now also measures forwarding through the real router (`bench_forward`).
+- `make fuzz-smoke` runs each fuzzer for `FUZZ_SECONDS` (default 60) instead of 1,000 inputs.
+
 ### Connection logging
 
 - `conn: open` and `conn: close` records now carry `via=<ip:port>`, the source address and port of the flow's upstream socket, which is the peer the backend sees. Backends only observe the router, so this is the value that joins a backend log line to the client tuple in `src`. Read with `getsockname(2)` per logged event; forwarding paths are unchanged.
@@ -33,13 +60,12 @@ All notable changes to this project are documented in this file. The format foll
 ### QUIC-LB wire interoperability
 
 - Added opt-in `quicLb` decoding pinned to draft-ietf-quic-load-balancers-21: unencrypted, single-pass AES, and four-pass Feistel formats, including odd lengths and long server IDs. Configuration IDs 0–6 can coexist for rotation; reserved ID 7 is unroutable.
-- Added per-route `quicLbServerIds` hexadecimal mappings with configuration-scoped hash indexes. Valid decoded mappings take precedence over tuple state and work with QUIC invariant long-header fields. The existing qsr-authenticated codec remains available as a mutually exclusive mode.
+- Added per-route `quicLbServerIds` hexadecimal mappings with configuration-scoped hash indexes. Valid decoded mappings take precedence over tuple state, except for fresh Initials, and work with QUIC invariant long-header fields.
 - Added draft/QUICHE vectors, packet/rebind/reload regressions, and a decoder fuzzer. Router-process steering and shared socket state remain separate work.
 - Removed the custom variadic logger: callers format with `snprintf` before invoking the bounded writer, eliminating CI's C23 `va_list` analyzer failure without suppressing it.
 
 ### Security and Linux reliability
 
-- Replaced malleable CTR CIDs with version `0x50` 20-byte HMAC-authenticated CIDs. This is a breaking wire-format change; coordinate backend upgrades and key rotation as described in `docs/cid-routing.md`.
 - Upstream sockets are explicitly bound and connected: unrelated return sources are filtered, port exhaustion is detected before publishing a flow, and backend-family changes create a new socket. Flow closure flushes queued descriptors before reuse.
 - Snapshotted session destinations across alias insertion and removed duplicate pressure eviction.
 - Reload only on completed config writes/atomic replacements; parse and DNS resolution use one background worker with bounded pending work.

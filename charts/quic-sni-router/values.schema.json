@@ -20,7 +20,6 @@
     "replicaCount": { "type": "integer", "minimum": 1 },
     "config": {
       "type": "object",
-      "not": { "required": ["quicLb", "cidEncoding"] },
       "required": ["listen", "sessions", "routes"],
       "properties": {
         "listen": {
@@ -37,7 +36,8 @@
           "required": ["idleTimeout", "maxSessions"],
           "properties": {
             "idleTimeout": { "type": "string", "pattern": "^[0-9]+s?$" },
-            "maxSessions": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+            "maxSessions": { "type": "integer", "minimum": 1, "maximum": 2500000 },
+            "maxInitialsPerSource": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
           }
         },
         "routes": {
@@ -48,7 +48,6 @@
             "properties": {
               "host": { "type": "string", "minLength": 1, "maxLength": 255 },
               "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
-              "serverId": { "type": "integer", "minimum": 1, "maximum": 255 },
               "quicLbServerIds": {
                 "type": "object",
                 "minProperties": 1,
@@ -82,11 +81,10 @@
             }
           }
         },
-        "cidEncoding": {
+        "metrics": {
           "type": "object",
-          "required": ["key"],
           "additionalProperties": false,
-          "properties": { "key": { "type": "string", "pattern": "^[0-9a-fA-F]{32}$" } }
+          "properties": { "listen": { "type": "string", "pattern": "^(.*:[0-9]+)?$" } }
         },
         "logging": {
           "type": "object",

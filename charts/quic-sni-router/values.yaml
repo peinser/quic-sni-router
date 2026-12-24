@@ -42,10 +42,21 @@ config:
     idleTimeout: 60s         # 1..86400; CLOCK_MONOTONIC-based expiry.
     # Provision for: expected conn/s × idleTimeout × ~5 (each new connection
     # creates ~5 table entries: forward + reverse tuple + DCID alias + SCID
-    # alias + DCID+SCID pair). 100000 sustains ~333 conn/s at default
+    # alias + DCID+SCID pair). 250000 sustains ~833 conn/s at default
     # idleTimeout. Under-provisioning breaks active connections mid-flight
-    # when the LRU eviction kicks in.
-    maxSessions: 100000      # 1..1000000; oldest-by-last-seen evicted on full.
+    # when the LRU eviction kicks in. Concurrent client flows are limited to a
+    # quarter of this, and to 90% of net.ipv4.ip_local_port_range (see
+    # podSecurityContext.sysctls). Raise resources.limits.memory along with it.
+    maxSessions: 250000      # 1..2500000; oldest-by-last-seen evicted on full.
+    # New-connection Initials accepted per second from one IPv4 /24 or IPv6 /64.
+    # 0 disables. With externalTrafficPolicy Cluster the router sees node
+    # addresses, so all clients behind a node subnet share this budget.
+    maxInitialsPerSource: 2000
+  metrics:
+    # HTTP endpoint inside the pod: /metrics (Prometheus) and /healthz. It is not
+    # exposed by the Service. The default liveness and readiness probes use it;
+    # "" turns both off. Restart required.
+    listen: ":9090"
   # routes is a map of <SNI>: { host, port }. Empty is valid but useless.
   # Example:
   #   rvr-a.flightdeck.tower.peinser.com:
@@ -53,7 +64,7 @@ config:
   #     port: 8443
   routes: {}
   # Optional unencrypted QUIC-LB draft-21 wire decoding.
-  # For cidEncoding or encrypted QUIC-LB, use existingSecret instead of inline keys.
+  # For encrypted QUIC-LB, use existingSecret instead of inline keys.
   # Each route supplies quicLbServerIds: {"0": "ed793a"}; quote hex IDs.
   # See docs/quic-lb.md for rotation and the encryption-vs-authentication distinction.
   # quicLb:
@@ -120,6 +131,11 @@ podSecurityContext:
   runAsUser: 10001
   runAsGroup: 65534
   fsGroup: 65534
+  # Each client flow uses one UDP source port, and the usual range has only 28232.
+  # This is on Kubernetes' safe sysctl list.
+  sysctls:
+    - name: net.ipv4.ip_local_port_range
+      value: "1024 65535"
   seccompProfile:
     type: RuntimeDefault
 
@@ -139,22 +155,18 @@ containerSecurityContext:
 resources:
   requests:
     cpu: 100m
-    memory: 64Mi
+    memory: 128Mi
   limits:
     # Intentionally no CPU limit — CFS throttling on a latency-sensitive UDP
     # dataplane causes nasty p99 spikes. Use requests + a LimitRange or
     # ResourceQuota at the namespace level if you need a cap.
-    memory: 256Mi
+    memory: 512Mi
 
-# UDP has no kubelet-native probe (no httpGet, no tcpSocket for UDP).
-# Defaults below are no-ops. If your image has `ss` (iproute2), uncomment the
-# exec probe to verify the listening socket is up.
+# Empty liveness and readiness probes default to /healthz on config.metrics.listen,
+# which the packet loop itself answers. There is no default when the chart does not
+# write the router's config (existingSecret, or configMap.create=false): set
+# probes here if that config has metrics.listen.
 startupProbe: {}
-# startupProbe:
-#   exec:
-#     command: ["sh", "-c", "ss -lnu sport = :443 | grep -q :443"]
-#   periodSeconds: 1
-#   failureThreshold: 30
 livenessProbe: {}
 readinessProbe: {}
 

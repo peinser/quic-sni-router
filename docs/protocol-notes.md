@@ -47,7 +47,7 @@ If a fresh client Initial decrypts cleanly but does not yet contain enough conti
 
 ## Session pinning, flows, and rebinding
 
-- Each client tuple gets a **flow**: a dedicated, explicitly bound and connected UDP socket toward its backend. The kernel filters unrelated source endpoints; the receiving fd identifies the client even with zero-length or rotated CIDs. Replies leave the listen socket with the original local address/interface selected using packet-info ancillary data. The source-port space, descriptor limit, and configured flow capacity all bound concurrency. Replacing a backend creates a new connected socket and generation after flushing the old socket's queued sends.
+- Each client tuple gets a **flow**: a dedicated, explicitly bound and connected UDP socket toward its backend. The kernel filters unrelated source endpoints; the receiving fd identifies the client even with zero-length or rotated CIDs. Replies leave the listen socket with the original local address/interface selected using packet-info ancillary data. The source-port space, descriptor limit, and configured flow capacity all bound concurrency. A tuple can have a second flow to another backend; it becomes the primary once the client uses a CID chosen by that backend. Flows without such proof expire after 10 seconds.
 - Tuple alias (client `(addr,port)` -> backend) is the fast path for client-to-backend classification.
 - Long-header DCID and (DCID, SCID) pair aliases are learned from client Initials, and the server-chosen SCID is learned from backend long-header responses (Initial, Handshake, Retry). A NAT rebinding that lands on a learned CID can recover the session; backend return traffic needs no CID inspection at all.
 - Short-header rebinding is best-effort: QUIC short headers do not self-describe the DCID length, so the router tries learned CID-length candidates from longest to shortest. On match the new client tuple is bound to the backend, and the next client packet flows through a fresh upstream socket (the backend sees a path migration and validates it per RFC 9000 section 9).
@@ -177,7 +177,7 @@ new behaviour: per-client upstream flow sockets; the receiving fd IS the
 
 - Linux: nonblocking sockets on one `epoll` set (listen socket + one upstream socket per flow + inotify), batched `recvmmsg` for receive and `sendmmsg` for send. The send batcher groups consecutive same-fd datagrams so a GRO burst still leaves as one syscall even across per-flow sockets.
 - Linux listen-socket receive/send buffers are raised best-effort to 4 MiB. The kernel may clamp this to `net.core.rmem_max` / `net.core.wmem_max`. Flow sockets keep kernel defaults.
-- `RLIMIT_NOFILE` is raised to the hard limit at startup; if it still cannot cover the flow table (sized at `maxSessions / 4`), a startup warning explains that excess concurrency degrades to LRU flow recycling.
+- `RLIMIT_NOFILE` is raised to the hard limit at startup; if it still cannot cover the flow table (sized at `maxSessions / 4`, and below the ephemeral port range outside transparent mode), a startup warning explains that excess concurrency degrades to LRU flow recycling.
 - Other platforms: portable nonblocking `poll()` + `recvfrom`/`sendto` fallback (development path).
 
 ## Current performance considerations

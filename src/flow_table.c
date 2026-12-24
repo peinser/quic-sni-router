@@ -109,6 +109,26 @@ qsr_flow_t *qsr_flow_table_get(const qsr_flow_table_t *table, const struct socka
   return &table->flows[table->index[pos] - 1U];
 }
 
+qsr_flow_t *qsr_flow_table_get_backend(const qsr_flow_table_t *table, const struct sockaddr_storage *client,
+                                       socklen_t client_len, const struct sockaddr_storage *backend,
+                                       socklen_t backend_len) {
+  qsr_flow_t *flow = qsr_flow_table_get(table, client, client_len);
+  for (int i = 0; i < 2 && flow != nullptr; i++) {
+    if (flow->backend_addr_len == backend_len && memcmp(&flow->backend_addr, backend, backend_len) == 0) {
+      return flow;
+    }
+    flow = flow->sibling == 0U ? nullptr : &table->flows[flow->sibling - 1U];
+  }
+  return nullptr;
+}
+
+void qsr_flow_table_promote(qsr_flow_table_t *table, const qsr_flow_t *flow) {
+  const size_t pos = index_find(table, &flow->client_addr, flow->client_addr_len);
+  if (pos != SIZE_MAX && table->index[pos] != 0U) {
+    table->index[pos] = qsr_flow_table_slot_of(table, flow) + 1U;
+  }
+}
+
 /*
  * Delete the index entry at `pos` and reinsert the following probe cluster so
  * lookups remain correct (same scheme as the session table's deletion).
@@ -133,7 +153,13 @@ static void remove_slot(qsr_flow_table_t *table, size_t slot, qsr_flow_close_rea
   }
   const size_t pos = index_find(table, &flow->client_addr, flow->client_addr_len);
   if (pos != SIZE_MAX && table->index[pos] != 0U) {
-    index_delete_at(table, pos);
+    if (flow->sibling != 0U) {
+      /* The tuple keeps its other flow, which takes over if this was the primary. */
+      table->flows[flow->sibling - 1U].sibling = 0U;
+      table->index[pos] = flow->sibling;
+    } else {
+      index_delete_at(table, pos);
+    }
   }
   if (flow->fd >= 0) {
     (void)close(flow->fd);
@@ -154,6 +180,15 @@ void qsr_flow_table_remove(qsr_flow_table_t *table, const qsr_flow_t *flow) {
   }
 }
 
+/* When a flow expires if it stays idle. */
+static time_t flow_deadline(const qsr_flow_table_t *table, const qsr_flow_t *flow) {
+  time_t timeout = table->idle_timeout_seconds;
+  if (!flow->validated && timeout > QSR_FLOW_UNVALIDATED_IDLE_SECONDS) {
+    timeout = QSR_FLOW_UNVALIDATED_IDLE_SECONDS;
+  }
+  return flow->last_seen + timeout;
+}
+
 size_t qsr_flow_table_evict_oldest(qsr_flow_table_t *table) {
   if (table == nullptr || table->flows == nullptr || table->capacity == 0U || table->count == 0U) {
     return 0U;
@@ -165,9 +200,10 @@ size_t qsr_flow_table_evict_oldest(qsr_flow_table_t *table) {
   do {
     for (size_t i = 0U; i < scans; i++) {
       const size_t slot = (table->evict_cursor + i) % table->capacity;
-      if (table->flows[slot].used && (victim == SIZE_MAX || table->flows[slot].last_seen < oldest)) {
+      if (table->flows[slot].used &&
+          (victim == SIZE_MAX || flow_deadline(table, &table->flows[slot]) < oldest)) {
         victim = slot;
-        oldest = table->flows[slot].last_seen;
+        oldest = flow_deadline(table, &table->flows[slot]);
       }
     }
     table->evict_cursor = (table->evict_cursor + scans) % table->capacity;
@@ -188,9 +224,8 @@ qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_st
       backend_len == 0U || backend_len > sizeof(*backend) || fd < 0) {
     return nullptr;
   }
-  size_t pos = index_find(table, client, client_len);
-  if (pos != SIZE_MAX && table->index[pos] != 0U) {
-    qsr_flow_t *flow = &table->flows[table->index[pos] - 1U];
+  qsr_flow_t *flow = qsr_flow_table_get_backend(table, client, client_len, backend, backend_len);
+  if (flow != nullptr) {
     if (flow->fd >= 0 && flow->fd != fd) {
       if (table->on_close != nullptr) {
         table->on_close(flow, QSR_FLOW_CLOSE_REMOVED, table->on_close_userdata);
@@ -198,23 +233,23 @@ qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_st
       (void)close(flow->fd);
     }
     flow->fd = fd;
-    memcpy(&flow->backend_addr, backend, sizeof(*backend));
-    flow->backend_addr_len = backend_len;
     flow->last_seen = now;
     return flow;
   }
-  if (table->free_count == 0U) {
-    if (qsr_flow_table_evict_oldest(table) == 0U) {
-      return nullptr;
-    }
-    /* Eviction reshuffled the index probe cluster; re-derive the insert spot. */
-    pos = index_find(table, client, client_len);
+  if (table->free_count == 0U && qsr_flow_table_evict_oldest(table) == 0U) {
+    return nullptr;
   }
+  /* Only now: eviction reshuffles the index, and may have removed this tuple's other flow. */
+  const size_t pos = index_find(table, client, client_len);
   if (pos == SIZE_MAX) {
     return nullptr;
   }
+  const size_t primary = table->index[pos];
+  if (primary != 0U && table->flows[primary - 1U].sibling != 0U) {
+    return nullptr;
+  }
   const size_t slot = table->free_slots[--table->free_count];
-  qsr_flow_t *flow = &table->flows[slot];
+  flow = &table->flows[slot];
   memset(flow, 0, sizeof(*flow));
   flow->used = true;
   flow->id = table->next_id++;
@@ -224,7 +259,12 @@ qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_st
   memcpy(&flow->backend_addr, backend, sizeof(*backend));
   flow->backend_addr_len = backend_len;
   flow->last_seen = now;
-  table->index[pos] = slot + 1U;
+  if (primary == 0U) {
+    table->index[pos] = slot + 1U;
+  } else {
+    flow->sibling = primary;
+    table->flows[primary - 1U].sibling = slot + 1U;
+  }
   table->count++;
   return flow;
 }
@@ -240,8 +280,7 @@ size_t qsr_flow_table_slot_of(const qsr_flow_table_t *table, const qsr_flow_t *f
   return (size_t)(flow - table->flows);
 }
 
-size_t qsr_flow_table_expire_incremental(qsr_flow_table_t *table, time_t now, time_t idle_timeout_seconds,
-                                         size_t scan_budget) {
+size_t qsr_flow_table_expire_incremental(qsr_flow_table_t *table, time_t now, size_t scan_budget) {
   if (table == nullptr || table->flows == nullptr || scan_budget == 0U) {
     return 0U;
   }
@@ -249,7 +288,7 @@ size_t qsr_flow_table_expire_incremental(qsr_flow_table_t *table, time_t now, ti
   size_t scanned = 0U;
   while (scanned < scan_budget && scanned < table->capacity) {
     const size_t slot = table->expire_cursor;
-    if (table->flows[slot].used && now - table->flows[slot].last_seen >= idle_timeout_seconds) {
+    if (table->flows[slot].used && now >= flow_deadline(table, &table->flows[slot])) {
       remove_slot(table, slot, QSR_FLOW_CLOSE_IDLE);
       expired++;
     }

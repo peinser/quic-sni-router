@@ -46,7 +46,11 @@ Pre-1.0. [ROADMAP.md](ROADMAP.md) has what is planned, [CHANGELOG.md](CHANGELOG.
 
 Each client tuple gets its own upstream UDP socket toward its backend. The backend therefore sees one router source port per client, and return traffic demultiplexes purely by which socket received it, with no table lookup at all in that direction. That is what makes concurrent connections to the same backend work, including clients that use zero-length connection IDs (Chrome does) or rotate them after the handshake.
 
-**Compatibility limit: one backend per client UDP tuple.** Two independent QUIC connections sharing one client UDP socket cannot reliably reach different backends through the same router address. Routing the second connection to a different backend replaces the first connection's upstream socket; in ordinary SNI mode, subsequent short-header packets from either connection go to the latest backend. Encoded-CID modes can select the backend per packet but still replace that shared flow, so they do not remove this limitation. Use distinct client UDP sockets/source ports for cross-backend connections. Connections sharing a tuple and targeting the same backend can share the flow.
+**Several backends on one client UDP tuple.** Two QUIC connections that share one client socket can reach two different backends. The router keeps a flow for each and picks between them by the connection ID in each packet. A flow counts as *validated* once the client uses the connection ID its backend chose, which a spoofed source never sees. Until then a new backend cannot take over the tuple from an existing one. The limits:
+
+- At most two backends per client tuple; a third replaces the second.
+- Short-header packets with a connection ID the router has not seen (rotated after the handshake) follow the tuple's primary flow, so the older connection can lose its route once the newer one is validated. QUIC-LB connection IDs do not have this problem. Neither do separate client sockets.
+- Backends that use zero-length connection IDs, or derive them from the client's, get weaker protection because a spoofer can guess them.
 
 Alongside the flows, the router keeps a session table of connection ID aliases learned from long-header packets in both directions. Those aliases are what let a NAT rebind recover: a client that reappears from a new source port is matched by its DCID instead of its tuple. It is best-effort, not guaranteed.
 
@@ -56,9 +60,10 @@ Backend hostnames are resolved once before the packet loop starts, and again on 
 
 - **Keep backends private.** Connected upstream sockets accept return packets only from the configured backend endpoint. This filters unrelated sources; QUIC authentication and upstream anti-spoofing remain necessary against spoofed backend traffic.
 - **Backends enforce anti-amplification.** The router drops unknown Initial datagrams shorter than 1200 bytes. This is a protocol minimum, not a no-amplification guarantee: a QUIC backend may send up to three times received bytes before address validation. Use BCP 38 / uRPF upstream.
-- **Rate limiting is not.** There is no per-source limit in the process. Put eBPF, nftables, or a cloud load balancer in front of it before exposing it to untrusted networks.
+- **Rate limiting is per source, not global.** `sessions.maxInitialsPerSource` (default 2000 per second) caps the packets per IPv4 /24 or IPv6 /64 that need a decryption or can open a flow, before any crypto runs. Established traffic is not counted. A flood from many spoofed prefixes passes it, so keep an upstream limit (eBPF, nftables, or a cloud load balancer) on untrusted networks. If a proxy or a Kubernetes Service with `externalTrafficPolicy: Cluster` hides client addresses, all clients behind one address share a budget: raise the limit, or set it to `0` to disable it.
 - **Size the session table.** A new QUIC connection creates roughly four to five entries (forward tuple, DCID alias, server SCID alias, DCID+SCID pair, plus a reverse tuple once a rebind happens). Budget `connections_per_second × idleTimeout_seconds × 5`; at 1000 conn/s with the default 60s timeout that is about 300k. When `maxSessions` is reached the least recently seen entry is evicted, which breaks live connections if you are under-provisioned.
-- **Size descriptors and source ports.** There is one connected, explicitly bound UDP socket per client tuple. Flow capacity is `maxSessions / 4` (minimum 256). The process raises `RLIMIT_NOFILE` and reports the Linux ephemeral-port range; a common range has only 28,232 ports shared with other processes in that network namespace. Descriptor or port exhaustion recycles a flow and retries once. Raising `ulimit` alone cannot provide more ports. Partition network namespaces/source capacity for larger deployments.
+- **Size descriptors and source ports.** There is one connected, explicitly bound UDP socket per flow. Flow capacity is `maxSessions / 4` (minimum 256). Outside transparent mode it is also limited to 90% of `net.ipv4.ip_local_port_range`, because every flow needs a source port: about 25,400 flows with the usual range, about 58,000 with `1024 65535`. The effective value is logged at startup and exported as `qsr_flow_capacity`. The process raises `RLIMIT_NOFILE` itself; when descriptors or ports run out it recycles a flow and retries once.
+- **Size memory.** With the defaults the router uses about 50 MiB idle. In a test with 58,000 flows and 100,000 sessions it used about 240 MiB including kernel sockets. Lower `maxSessions` on small hosts.
 - **One dataplane core per process.** `SO_REUSEPORT` hashes tuples between processes sharing a network namespace. State is not shared: NAT rebinding or changing the worker set can select a worker without the connection's aliases. Kubernetes replicas instead have independent namespaces and rely on Service/LB flow affinity. Keep worker ownership stable or use coordinated CID-aware steering; scaling is not automatically migration-safe.
 - **ECH shows you the cover name.** With Encrypted ClientHello the router only ever sees the outer SNI (`cloudflare-ech.com` and friends). Routing works if that cover name is a configured route, and drops otherwise. The inner name is unreachable without terminating TLS, which is exactly what this thing refuses to do.
 
@@ -105,19 +110,22 @@ listen:
   transparent: false       # optional Linux client source tuple toward backends; restart required
 sessions:
   idleTimeout: 60s         # 1..86400, measured on CLOCK_MONOTONIC
-  maxSessions: 100000      # table entries, not connections; see the sizing note above
+  maxSessions: 250000      # table entries, not connections; see the sizing note above
+  maxInitialsPerSource: 2000 # per second, per IPv4 /24 or IPv6 /64; 0 disables
 routes:
   rvr-a.flightdeck.tower.peinser.com:
     host: flightdeck-rvr-a.tower-system.svc.cluster.local
     port: 8443             # 1..65535
 logging:
   connections: false       # one stderr line per backend flow open and close
+metrics:
+  listen: ":9090"          # Linux: HTTP /metrics and /healthz; off when omitted, restart required
 ```
 
 Parsing is done by [libyaml](https://github.com/yaml/libyaml), so the whole YAML 1.1 surface is accepted: block and flow style, quoted and multi-line scalars, comments, anchors, aliases. The schema on top of it is deliberately unforgiving:
 
-- The only top-level keys are `listen`, `sessions`, `routes`, `cidEncoding`, `quicLb`, and `logging`. Anything else is an error rather than a silently ignored typo.
-- Each route requires `host` and `port`, with optional `serverId` for qsr-authenticated CIDs or `quicLbServerIds` for QUIC-LB. Other keys are rejected.
+- The only top-level keys are `listen`, `sessions`, `routes`, `quicLb`, `logging`, and `metrics`. Anything else is an error rather than a silently ignored typo.
+- Each route requires `host` and `port`, with optional `quicLbServerIds` for QUIC-LB. Other keys are rejected.
 - SNI keys are lower-cased and validated as DNS names: no empty labels, no leading hyphens, 255 characters max.
 - An empty file means defaults.
 
@@ -225,9 +233,9 @@ A transparent tuple keeps its family: IPv4 clients (including v4-mapped clients
 on a dual-stack listener) reach IPv4 backends, IPv6 clients IPv6 backends.
 When a backend host resolves to both families, QSR keeps the first address of
 each and picks the one matching the client. Install the return path for both
-families, and make both addresses reach the same backend instance: encoded CIDs
+families, and make both addresses reach the same backend instance: QUIC-LB CIDs
 identify the route, so a client migrating between families arrives at the other
-address. Without encoded CIDs, a connection cannot migrate between families.
+address. Without QUIC-LB CIDs, a connection cannot migrate between families.
 For a host with a single family, startup and reload log the excluded client
 family per route. Resolution uses `AI_ADDRCONFIG`: a router host with addresses
 in only one family gets only that family, also from `/etc/hosts`. If the other
@@ -269,7 +277,7 @@ or an nftables `fib saddr . iif oif missing drop` rule. See the
 
 ### Hot reload
 
-The directory holding `config.yaml` is watched with `inotify`. Completed writes, atomic file replacement, and Kubernetes `..data` swaps trigger a background parse and DNS resolution. Intermediate modifications and unrelated filenames are ignored. One worker builds a candidate at a time; updates arriving during resolution schedule another candidate before publication. The dataplane atomically publishes valid candidates and evicts sessions whose backend disappeared. This deliberately terminates those sessions, and is not a lossless reload guarantee. Changes to `listen.udp`, `listen.fwmark`, `listen.transparent`, and `sessions.maxSessions` require restart.
+The directory holding `config.yaml` is watched with `inotify`. Completed writes, atomic file replacement, and Kubernetes `..data` swaps trigger a background parse and DNS resolution. Intermediate modifications and unrelated filenames are ignored. One worker builds a candidate at a time; updates arriving during resolution schedule another candidate before publication. The dataplane atomically publishes valid candidates and evicts sessions whose backend disappeared. This deliberately terminates those sessions, and is not a lossless reload guarantee. Changes to `listen.udp`, `listen.fwmark`, `listen.transparent`, `metrics.listen`, and `sessions.maxSessions` require restart.
 
 DNS timeouts no longer stall packet forwarding; failed candidates retain the previous configuration. Startup still resolves synchronously, and process shutdown waits for an outstanding resolver worker. Prefer atomic rename for config updates: completed-write notifications cannot make arbitrary concurrent in-place writers transactional.
 
@@ -279,18 +287,16 @@ Wildcard listeners prefer dual-stack IPv6 with IPv4 fallback. Explicit IPv6 addr
 
 The receive path reserves 64 KiB per GRO slot and rejects payload/ancillary truncation. Compatible same-destination batches use UDP GSO with per-datagram fallback. Individual datagrams remain capped at 1500 bytes; jumbo QUIC datagrams are not supported. Startup logs effective kernel socket buffers and port capacity.
 
-- `SIGUSR1`: emit live counters, including kernel drops, send errno counts, truncations, allocation failures, evictions, GSO batches, and log drops.
-- `SIGUSR2`: stop admitting unknown connections, continue routing existing state/authenticated CIDs, and exit once flows expire. Keep the LB delivering established traffic while draining; encrypted QUIC close frames cannot be observed, so idle expiry determines completion.
+- `metrics.listen` serves Prometheus counters on `/metrics` and a liveness check on `/healthz`, over plain HTTP without authentication: bind it to a private address or restrict it with a firewall. The packet loop answers both, so `/healthz` fails when the loop hangs. Drops are counted by reason: `qsr_rate_limited_total`, `qsr_unknown_sni_total`, `qsr_parse_failures_total`, `qsr_unknown_short_total`, `qsr_unknown_non_initial_total`, `qsr_drain_drops_total`, `qsr_kernel_drops_total`.
+- `SIGUSR1`: write the same counters to the log.
+- `SIGUSR2`: stop admitting unknown connections, continue routing existing state and QUIC-LB CIDs, and exit once flows expire. Keep the LB delivering established traffic while draining; encrypted QUIC close frames cannot be observed, so idle expiry determines completion.
 - `SIGTERM` / `SIGINT`: flush queued sends and close immediately. They do not preserve active connections. A Kubernetes grace period or `maxUnavailable: 0` alone does not make rollouts connection-preserving.
 
-Authenticated CID routing has a new, incompatible format; see [docs/cid-routing.md](docs/cid-routing.md) before upgrading backends using `cidEncoding`.
-
-For cooperating backends that issue QUIC-LB CIDs, the alternative `quicLb` mode
+For cooperating backends that issue QUIC-LB CIDs, the optional `quicLb` mode
 supports the encrypted and unencrypted formats of draft-ietf-quic-load-balancers-21,
 multi-byte server IDs, and overlapping configurations for key rotation. See
 [docs/quic-lb.md](docs/quic-lb.md) for configuration and compatibility boundaries.
-QUIC-LB encryption is not CID authentication; this mode is mutually exclusive
-with `cidEncoding`.
+QUIC-LB encryption is not CID authentication.
 
 More examples are in [docs/examples.md](docs/examples.md), and [examples/mtls-backends/](examples/mtls-backends/) is a Compose demo with two HTTP/3 mTLS backends routed by SNI.
 

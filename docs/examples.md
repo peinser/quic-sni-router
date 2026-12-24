@@ -19,7 +19,7 @@ listen:
   udp: ":443"
 sessions:
   idleTimeout: 60s
-  maxSessions: 100000
+  maxSessions: 250000
 routes:
   rvr-a.flightdeck.tower.peinser.com:
     host: flightdeck-rvr-a
@@ -68,7 +68,7 @@ The earlier `io_uring` path was synchronous (submit-then-wait per packet) and sl
 
 - The dataplane is single-threaded. Processes in one namespace can share a port with `SO_REUSEPORT`, but state is local and NAT rebinding or worker changes can select a different owner. Kubernetes pods have independent namespaces and are balanced by the Service/LB. Stable tuple affinity is necessary; CID-aware steering requires deployment-level coordination.
 - Idle expiry uses `CLOCK_MONOTONIC`, so an NTP step or wall-clock adjustment will not flush sessions.
-- `SIGUSR1` reports counters. `SIGUSR2` stops unknown connection admission and exits after flows expire; keep established traffic routed to the process during this phase. `SIGINT`/`SIGTERM` flush the send queue and immediately close connections. Kubernetes grace periods alone do not preserve connections.
+- `metrics.listen` serves `/metrics` and `/healthz`; `SIGUSR1` logs the same counters. `SIGUSR2` stops unknown connection admission and exits after flows expire; keep established traffic routed to the process during this phase. `SIGINT`/`SIGTERM` flush the send queue and immediately close connections. Kubernetes grace periods alone do not preserve connections.
 - Backends are resolved at startup AND on every hot reload (see below). If only the *IP* behind a stable hostname changes (no config edit), restart the router (`kubectl rollout restart deploy/quic-sni-router`).
 
 ## Hot reloading the route config
@@ -88,7 +88,9 @@ What happens on reload:
 | `listen.udp` | Logged + ignored. Requires process restart. |
 | `listen.fwmark` | Logged + ignored. Requires process restart; retained for new upstream sockets too. |
 | `listen.transparent` | Logged + ignored. Requires process restart. |
+| `sessions.maxInitialsPerSource` | Updated immediately. |
 | `sessions.maxSessions` | Logged + ignored. Requires process restart. |
+| `metrics.listen` | Logged + ignored. Requires process restart. |
 
 Validation is fail-closed: if the new file fails to parse, or any backend hostname fails to resolve, the previous config keeps serving traffic and the reason is logged to stderr.
 

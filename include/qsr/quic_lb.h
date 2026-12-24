@@ -4,7 +4,7 @@
 #include "qsr/common.h"
 
 /* Wire format pinned to draft-ietf-quic-load-balancers-21, sections 3 and 5.
- * Unlike the qsr HMAC codec, QUIC-LB encrypts but does NOT authenticate CIDs. */
+ * QUIC-LB encrypts but does NOT authenticate CIDs. */
 #define QSR_QUIC_LB_CONFIGS 7U
 #define QSR_QUIC_LB_MAX_SERVER_ID 15U
 

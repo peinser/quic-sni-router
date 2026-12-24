@@ -1,14 +1,13 @@
 # quic-sni-router Helm chart
 
-Deploys [quic-sni-router](https://github.com/Peinser/quic-sni-router) into Kubernetes: a QUIC SNI router that accepts QUIC v1 and v2 Initial packets, reads the TLS ClientHello SNI, and forwards original datagrams unchanged to a configured backend. Backends terminate TLS/mTLS; the router holds no TLS private keys. Optional CID decoding uses separate symmetric keys.
+Deploys [quic-sni-router](https://github.com/Peinser/quic-sni-router) into Kubernetes: a QUIC SNI router that accepts QUIC v1 and v2 Initial packets, reads the TLS ClientHello SNI, and forwards original datagrams unchanged to a configured backend. Backends terminate TLS/mTLS; the router holds no TLS private keys. Optional QUIC-LB decoding uses separate symmetric keys.
 
 ## Install
 
 For unencrypted QUIC-LB-capable backends, set `config.quicLb.configurations` and each route's
 `quicLbServerIds` map. Hex IDs must be strings (quote leading zeros). The chart
 validates basic shapes/ranges; the router also validates ID lengths, configuration
-references, duplicate assignments, and rotation settings. `quicLb` and
-`cidEncoding` are mutually exclusive. See [QUIC-LB configuration](../../docs/quic-lb.md)
+references, duplicate assignments, and rotation settings. See [QUIC-LB configuration](../../docs/quic-lb.md)
 for draft revision, key rotation, and the distinction between encryption and CID
 authentication. Router-process steering remains separate work.
 
@@ -43,7 +42,7 @@ helm upgrade qsr oci://harbor.peinser.com/library/charts/quic-sni-router \
 
 ## Confidential configuration
 
-For `cidEncoding` or encrypted QUIC-LB, provision an externally managed Kubernetes
+For encrypted QUIC-LB, provision an externally managed Kubernetes
 Secret in the release namespace with the **complete** router configuration under
 the key `router.yaml`. Manage it through your secret-management tooling, outside
 Helm. Then set only its name in values:
@@ -69,7 +68,7 @@ Secret volume updates use the same hot-reload path as ConfigMaps (no `subPath`
 mount). `configMap.checksumAnnotation` is ignored in Secret mode; restart pods
 explicitly when changing restart-only settings.
 
-Inline `config.cidEncoding` and QUIC-LB `key` fields are rejected, including when
+Inline QUIC-LB `key` fields are rejected, including when
 using an external configuration. This keeps keys out of generated ConfigMaps and
 new Helm release values. When migrating, remove old inline keys from values
 (avoid `--reuse-values`), provision the Secret, and rotate keys previously stored
@@ -284,7 +283,7 @@ configMap:
   checksumAnnotation: true
 ```
 
-The following fields require a process restart and are ignored on reload with a logged warning: `config.listen.udp`, `config.listen.fwmark`, `config.listen.transparent`, `config.sessions.maxSessions`.
+The following fields require a process restart and are ignored on reload with a logged warning: `config.listen.udp`, `config.listen.fwmark`, `config.listen.transparent`, `config.metrics.listen`, `config.sessions.maxSessions`.
 
 ## Values
 
@@ -298,27 +297,30 @@ Highlights:
 | `image.repository` | `ghcr.io/peinser/quic-sni-router` | Override for a fork or local mirror. |
 | `image.tag` | `""` (uses `.Chart.appVersion`) | The publish pipeline pins this to `<version>-<sha>`. |
 | `config.routes` | `{}` | Map of SNI to `{host, port}`. Empty is valid but causes every Initial to be dropped. |
+| `config.sessions.maxSessions` | `250000` | Session table size; flow capacity is a quarter of it. Lower it together with `resources.limits.memory`. |
+| `config.sessions.maxInitialsPerSource` | `2000` | New-connection packets per second per IPv4 /24 or IPv6 /64; `0` disables. With `externalTrafficPolicy: Cluster` clients share node addresses and therefore budgets: raise it for busy sites. |
+| `config.metrics.listen` | `":9090"` | HTTP `/metrics` and `/healthz` on the pod, not on the Service. Empty disables it and the default probes. |
 | `existingSecret` | `""` | Existing Secret containing complete `router.yaml`; overrides ConfigMap settings. Required for confidential CID configuration. |
 | `config.listen.fwmark` | `0` | Linux socket mark on all QSR UDP sockets; nonzero requires a capability and matching policy rules. Restart required. |
 | `config.listen.transparent` | `false` | Linux: backends see the client's IP and port. **Sets the Service's `externalTrafficPolicy` to `Local`**, overriding `service.externalTrafficPolicy`. Requires a capability and a return path the chart does not install; see [Transparent client source](#transparent-client-source-linux). Restart required. |
 | `service.type` | `LoadBalancer` | Use `NodePort` for bare-metal without an LB. |
 | `service.externalTrafficPolicy` | `Cluster` | Standard kube-proxy behaviour. Set to `Local` to preserve the real client source IP (and skip nodes without a router pod). Ignored, and `Local` used, while `config.listen.transparent` is true. |
-| `podSecurityContext` | runAsNonRoot, uid 10001, RuntimeDefault seccomp | Hardened defaults; override only with reason. |
+| `podSecurityContext` | runAsNonRoot, uid 10001, RuntimeDefault seccomp, `net.ipv4.ip_local_port_range=1024 65535` | Hardened defaults; override only with reason. The sysctl is in the Kubernetes safe set and allows about 58,000 flows per pod. |
 | `containerSecurityContext` | `cap drop ALL`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false` | Default settings need no additional capabilities. Nonzero `fwmark` requires `NET_ADMIN` or, on Linux 5.17+, `NET_RAW`. `transparent: true` requires `NET_RAW` or `NET_ADMIN`. |
-| `resources.limits` | memory only | No CPU limit — CFS throttling causes p99 spikes on UDP. |
+| `resources.limits` | memory only (512Mi) | No CPU limit — CFS throttling causes p99 spikes on UDP. |
 | `podDisruptionBudget.enabled` | `true` | Only rendered when `replicaCount > 1`. |
 | `networkPolicy.enabled` | `false` | Cluster-CNI- and namespace-specific; opt in per environment. |
 
 ## Probes and UDP
 
-Kubelet has no native readiness/liveness probe for UDP services. The defaults are no-op. If your image bundles `iproute2`, uncomment the exec probe stub in `values.yaml`. The router process exits non-zero on a fatal error so the standard pod restart loop applies regardless.
+Kubelet has no UDP probe, so the liveness and readiness probes request `/healthz` on the metrics port. The router's packet loop answers it, so a hung loop fails the probe. The chart sets these probes only when it writes the configuration itself: with `existingSecret` or an empty `config.metrics.listen`, set `livenessProbe` and `readinessProbe` yourself.
 
 ## Security
 
 See [SECURITY.md](../../SECURITY.md) and [docs/threat-model.md](../../docs/threat-model.md). Quick checklist before WAN exposure:
 
 - Backends on a non-routable / cluster-internal network (the chart `Service` is `ClusterIP`-friendly out of the box for backends).
-- Upstream BCP 38 / uRPF + per-source rate limit at the LB. With `config.listen.transparent`, backends see client addresses directly, so drop internal and bogon sources before they reach the router.
+- Upstream BCP 38 / uRPF, and a rate limit across sources at the LB; the router's own limit is per source prefix. With `config.listen.transparent`, backends see client addresses directly, so drop internal and bogon sources before they reach the router.
 - Consider `service.externalTrafficPolicy: Local` if you need real client IPs and accept that LB traffic to nodes without a router pod is dropped.
 - Set `networkPolicy.enabled: true` with namespace-restricted ingress.
 - `serviceAccount.automount: false` (chart default) — the router needs no Kubernetes API access. With `serviceAccount.create: false` (chart default) the pod uses the namespace's `default` ServiceAccount; combined with `automount: false` no API token is mounted regardless.

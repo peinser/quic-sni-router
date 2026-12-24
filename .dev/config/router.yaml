@@ -2,7 +2,7 @@ listen:
   udp: ":443"
 sessions:
   idleTimeout: 60s
-  maxSessions: 100000
+  maxSessions: 250000
 routes:
   rvr-a.flightdeck.tower.peinser.com:
     host: flightdeck-rvr-a

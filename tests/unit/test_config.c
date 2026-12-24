@@ -185,7 +185,6 @@ void test_route_table(void);
 void test_session_table(void);
 void test_flow_table(void);
 void test_hash(void);
-void test_cid_codec(void);
 void test_quic_lb(void);
 
 static void test_quic_lb_config(void) {
@@ -214,13 +213,13 @@ static void test_quic_lb_config(void) {
       "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {7: '00ab01'}}}\n",
       "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {0: '0:ab01'}}}\n",
       "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {0: 'abc'}}}\n",
+      "routes: {one.test: {host: 127.0.0.1, port: 8443, serverId: 1}}\n", /* Removed with cidEncoding. */
+      "cidEncoding: {key: '00112233445566778899aabbccddeeff'}\n",
+      /* NOLINTNEXTLINE(bugprone-suspicious-missing-comma): one document per entry. */
       "quicLb: {configurations: [{id: 0, serverIdLength: 3, nonceLength: 4}]}\n"
       "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {0: '0001'}}}\n",
       "quicLb: {configurations: [{id: 0, serverIdLength: 3, nonceLength: 4},"
       " {id: 0, serverIdLength: 3, nonceLength: 4}]}\n",
-      "quicLb: {configurations: [{id: 0, serverIdLength: 3, nonceLength: 4}]}\n"
-      "cidEncoding: {key: '00112233445566778899aabbccddeeff'}\n"
-      "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {0: '000001'}}}\n",
       "quicLb: {configurations: [{id: 0, serverIdLength: 3, nonceLength: 4}]}\n"
       "routes: {one.test: {host: 127.0.0.1, port: 8443, quicLbServerIds: {0: '000001'}},"
       " two.test: {host: 127.0.0.1, port: 8444, quicLbServerIds: {0: '000001'}}}\n",
@@ -228,6 +227,16 @@ static void test_quic_lb_config(void) {
   for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
     load_and_unlink(invalid[i], &config, QSR_ERR_INVALID);
   }
+}
+
+static void test_limits_and_metrics(void) {
+  qsr_config_t config;
+  qsr_config_default(&config);
+  ASSERT_TRUE(config.max_initials_per_source == QSR_MAX_INITIALS_PER_SOURCE_DEFAULT && config.metrics_listen[0] == '\0');
+  load_and_unlink("sessions: {maxInitialsPerSource: 0}\nmetrics: {listen: ':9090'}\n", &config, QSR_OK);
+  ASSERT_TRUE(config.max_initials_per_source == 0U && strcmp(config.metrics_listen, ":9090") == 0);
+  load_and_unlink("sessions: {maxInitialsPerSource: -1}\n", &config, QSR_ERR_INVALID);
+  load_and_unlink("metrics: {port: 9090}\n", &config, QSR_ERR_INVALID);
 }
 
 void test_config(void) {
@@ -246,6 +255,7 @@ void test_config(void) {
   test_rejects_malformed_yaml();
   test_logging_connections_flag();
   test_quic_lb_config();
+  test_limits_and_metrics();
 }
 
 int main(void) {
@@ -258,7 +268,6 @@ int main(void) {
   test_route_table();
   test_session_table();
   test_flow_table();
-  test_cid_codec();
   test_quic_lb();
   return 0;
 }

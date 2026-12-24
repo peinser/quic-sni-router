@@ -587,7 +587,7 @@ static void test_coalesced_initials(void) {
   qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
   ASSERT_TRUE(config != nullptr && pending != nullptr);
   qsr_config_default(config);
-  ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "127.0.0.1", 8443, 0) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "127.0.0.1", 8443) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_resolve(&config->routes, false) == QSR_OK);
   const uint32_t versions[] = {QSR_QUIC_V1, QSR_QUIC_V2};
   for (size_t v = 0; v < 2; v++) {
@@ -636,7 +636,8 @@ static void test_shared_socket_cross_backend(void) {
   ASSERT_TRUE(runtime != nullptr && pending != nullptr);
   qsr_config_default(&runtime->config);
   ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 4) == QSR_OK);
-  ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
+  ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 64) == QSR_OK);
+  runtime->config.max_initials_per_source = 0;
   qsr_dataplane_t dp = {.runtime = runtime, .pending_initials = pending,
                         .epoll_fd = epoll_create1(EPOLL_CLOEXEC)};
   ASSERT_TRUE(dp.epoll_fd >= 0);
@@ -649,14 +650,13 @@ static void test_shared_socket_cross_backend(void) {
   const char *names[] = {"rvr-a.flightdeck.test", "rvr-b.flightdeck.test"};
   for (size_t i = 0; i < 2; i++) {
     ASSERT_TRUE(qsr_route_table_add(&runtime->config.routes, names[i], "127.0.0.1",
-                                    ntohs(((struct sockaddr_in *)&backends[i])->sin_port), 0) == QSR_OK);
+                                    ntohs(((struct sockaddr_in *)&backends[i])->sin_port)) == QSR_OK);
   }
   ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
   uint8_t hello[77] = {1,0,0,73,3,3};
   const uint8_t tail[] = {0,0,2,0x13,1,1,0,0,30,0,0,0,26,0,24,0,0,21,
                           'r','v','r','-','a','.','f','l','i','g','h','t','d','e','c','k','.','t','e','s','t'};
   memcpy(hello + 38, tail, sizeof(tail));
-  uint64_t first_id = 0;
   uint8_t buffer[1200];
   for (uint8_t i = 0; i < 2; i++) {
     hello[60] = (uint8_t)('a' + i);
@@ -667,21 +667,65 @@ static void test_shared_socket_cross_backend(void) {
     handle_client_packet(&dp, packet, sizeof(packet), &client, sizeof(struct sockaddr_in), i + 1);
     ASSERT_TRUE(recv(backend_fds[i], buffer, sizeof(buffer), 0) == sizeof(packet));
     ASSERT_TRUE(memcmp(buffer, packet, sizeof(packet)) == 0);
+    /* A bare Initial, which anyone can spoof, never displaces the first connection. */
     const qsr_flow_t *flow = qsr_flow_table_get(&runtime->flows, &client, sizeof(struct sockaddr_in));
-    ASSERT_TRUE(flow != nullptr && memcmp(&flow->backend_addr, &backends[i], sizeof(backends[i])) == 0);
-    if (i == 0) {
-      first_id = flow->id;
-    } else {
-      ASSERT_TRUE(flow->id != first_id);
-    }
+    ASSERT_TRUE(flow != nullptr && memcmp(&flow->backend_addr, &backends[0], sizeof(backends[0])) == 0);
   }
-  /* Even a short header carrying the first connection's CID now goes to B. */
-  const uint8_t short_packet[] = {0x40, 1, 2, 3, 4, 5, 6, 7, 0};
+  uint8_t short_packet[] = {0x40, 0xa0, 2, 3, 4, 5, 6, 7, 0, 0xff};
   handle_client_packet(&dp, short_packet, sizeof(short_packet), &client, sizeof(struct sockaddr_in), 3);
   sender_flush(&dp.sender);
-  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) == sizeof(short_packet));
-  ASSERT_TRUE(memcmp(buffer, short_packet, sizeof(short_packet)) == 0);
-  ASSERT_TRUE(recv(backend_fds[0], buffer, sizeof(buffer), 0) < 0 && errno == EAGAIN);
+  ASSERT_TRUE(recv(backend_fds[0], buffer, sizeof(buffer), 0) == sizeof(short_packet));
+  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) < 0 && errno == EAGAIN);
+
+  /* Both backends choose a CID. Answering B with B's CID is what makes B the default. */
+  dp.main_fd = client_fd;
+  uint8_t handshake[] = {0xe0, 0, 0, 0, 1, 1, 9, 8, 0xa0, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0};
+  qsr_flow_t *flows[2];
+  for (uint8_t i = 0; i < 2; i++) {
+    flows[i] = qsr_flow_table_get_backend(&runtime->flows, &client, sizeof(struct sockaddr_in), &backends[i],
+                                          sizeof(struct sockaddr_in));
+    ASSERT_TRUE(flows[i] != nullptr && !flows[i]->validated);
+    handshake[8] = (uint8_t)(0xa0U + i);
+    handle_backend_packet(&dp, flows[i], handshake, sizeof(handshake), &backends[i], sizeof(struct sockaddr_in), 3);
+  }
+  sender_flush(&dp.sender);
+  uint8_t answer[] = {0xe0, 0, 0, 0, 1, 8, 0xa1, 2, 3, 4, 5, 6, 7, 0, 1, 9, 0, 0, 0, 0};
+  handle_client_packet(&dp, answer, sizeof(answer), &client, sizeof(struct sockaddr_in), 4);
+  sender_flush(&dp.sender);
+  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) == sizeof(answer));
+  ASSERT_TRUE(flows[1]->validated && !flows[0]->validated);
+  ASSERT_TRUE(qsr_flow_table_get(&runtime->flows, &client, sizeof(struct sockaddr_in)) == flows[1]);
+  /* An unknown CID follows the default; the CID that A chose still reaches A. */
+  const uint8_t cids[] = {0xbb, 0xa0};
+  const int expected[] = {backend_fds[1], backend_fds[0]};
+  for (size_t i = 0; i < 2; i++) {
+    short_packet[1] = cids[i];
+    handle_client_packet(&dp, short_packet, sizeof(short_packet), &client, sizeof(struct sockaddr_in), 5);
+    sender_flush(&dp.sender);
+    ASSERT_TRUE(recv(expected[i], buffer, sizeof(buffer), 0) == sizeof(short_packet));
+  }
+
+  /* A client-chosen DCID that happens to decode as B's QUIC-LB server ID: the SNI, naming A, decides. */
+  const qsr_quic_lb_server_id_t server_id = {.bytes = {2}, .len = 1};
+  ASSERT_TRUE(qsr_quic_lb_config_init(&runtime->config.quic_lb, 0, 1, 4, nullptr) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&runtime->config.routes, 1, 0, &server_id) == QSR_OK);
+  struct sockaddr_storage other = loopback(40009);
+  struct sockaddr_storage decoded;
+  socklen_t decoded_len = 0;
+  hello[60] = 'a';
+  uint8_t initial[1200];
+  protect_initial(initial, QSR_QUIC_V1, 2, 0, hello, 0, 40);
+  protect_initial(initial + 600, QSR_QUIC_V1, 2, 1, hello + 40, 40, 37);
+  ASSERT_TRUE(lookup_quic_lb_cid(&runtime->config, initial, sizeof(initial), &other, &decoded, &decoded_len));
+  ASSERT_TRUE(memcmp(&decoded, &backends[1], sizeof(struct sockaddr_in)) == 0);
+  handle_client_packet(&dp, initial, sizeof(initial), &other, sizeof(struct sockaddr_in), 6);
+  ASSERT_TRUE(recv(backend_fds[0], buffer, sizeof(buffer), 0) == sizeof(initial));
+  /* An Initial that its DCID does not decrypt continues a connection, so there the server ID decides. */
+  initial[13] = 77;
+  other = loopback(40010);
+  handle_client_packet(&dp, initial, sizeof(initial), &other, sizeof(struct sockaddr_in), 6);
+  sender_flush(&dp.sender);
+  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) == sizeof(initial));
   qsr_flow_table_free(&runtime->flows);
   qsr_session_table_free(&runtime->sessions);
   close(dp.epoll_fd);
@@ -783,7 +827,8 @@ static void test_transparent_via_and_reroute(void) {
   qsr_flow_t *flow =
       flow_acquire(&dp, &client, sizeof(*sin), &backend_a, sizeof(struct sockaddr_in), 10, "via.example", nullptr, 0);
   ASSERT_TRUE(flow != nullptr);
-  int old_fd = flow->fd;
+  const qsr_flow_t *first = flow;
+  const int old_fd = flow->fd;
   ASSERT_TRUE(send(flow->fd, "x", 1, 0) == 1);
   char payload[4] = {0};
   struct sockaddr_in peer = {0};
@@ -792,13 +837,17 @@ static void test_transparent_via_and_reroute(void) {
   ASSERT_TRUE(peer.sin_port == sin->sin_port && peer.sin_addr.s_addr == sin->sin_addr.s_addr);
   flow =
       flow_acquire(&dp, &client, sizeof(*sin), &backend_b, sizeof(struct sockaddr_in), 11, "via.example", nullptr, 0);
-  ASSERT_TRUE(flow != nullptr && runtime->flows.count == 1);
-  /* The original FD has been closed before the new bind. FD numbers may be reused. */
+  /* Both flows own the client's address at once, each connected to its own backend. */
+  ASSERT_TRUE(flow != nullptr && runtime->flows.count == 2 && flow->fd != old_fd);
   ASSERT_TRUE(send(flow->fd, "y", 1, 0) == 1);
   peer_len = sizeof(peer);
   ASSERT_TRUE(recvfrom(receiver_b, payload, sizeof(payload), 0, (struct sockaddr *)&peer, &peer_len) == 1);
   ASSERT_TRUE(peer.sin_port == sin->sin_port && peer.sin_addr.s_addr == sin->sin_addr.s_addr);
-  (void)old_fd;
+  int reuse = 1;
+  socklen_t reuse_len = sizeof(reuse);
+  ASSERT_TRUE(getsockopt(old_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_len) == 0 && reuse == 0);
+  ASSERT_TRUE(getsockopt(flow->fd, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_len) == 0 && reuse == 0);
+  qsr_flow_table_remove(&runtime->flows, first);
   qsr_flow_table_remove(&runtime->flows, flow);
   char log[4096] = {0};
   ASSERT_TRUE(read(fds[0], log, sizeof(log) - 1U) > 0);
@@ -806,7 +855,7 @@ static void test_transparent_via_and_reroute(void) {
   ASSERT_TRUE(strstr(log, " via=198.51.100.19:41119\n") != nullptr);
   ASSERT_TRUE(dp.metrics.transparent_bind_conflicts == 0);
   /* A different process/socket can still own the spoofed tuple. Reject it
-   * explicitly: no SO_REUSEADDR and no router-source-IP fallback. */
+   * explicitly: no shared bind and no router-source-IP fallback. */
   const int blocker = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   ASSERT_TRUE(blocker >= 0 && setsockopt(blocker, IPPROTO_IP, IP_TRANSPARENT, &enabled, sizeof(enabled)) == 0);
   ASSERT_TRUE(bind(blocker, (struct sockaddr *)sin, sizeof(*sin)) == 0);
@@ -967,11 +1016,11 @@ static void test_ipv6_listener_and_drain(void) {
   config->max_sessions = 1024;
   snprintf(config->listen_udp, sizeof(config->listen_udp), ":%u", ntohs(destination.sin6_port));
   ASSERT_TRUE(qsr_route_table_add(&config->routes, "example.test", "127.0.0.1",
-                                   ntohs(((struct sockaddr_in *)&backend)->sin_port), 42) == QSR_OK);
-  ASSERT_TRUE(qsr_cid_codec_init_from_hex(&config->cid_codec, "00112233445566778899aabbccddeeff") == QSR_OK);
-  uint8_t packet[1 + QSR_CID_ENCODED_LEN] = {0x40};
-  const uint8_t nonce[QSR_CID_NONCE_LEN] = {1, 2, 3, 4, 5, 6, 7};
-  ASSERT_TRUE(qsr_cid_codec_encode(&config->cid_codec, 42, nonce, packet + 1) == QSR_OK);
+                                   ntohs(((struct sockaddr_in *)&backend)->sin_port)) == QSR_OK);
+  const qsr_quic_lb_server_id_t server_id = {.bytes = {0xed, 0x79, 0x3a}, .len = 3};
+  ASSERT_TRUE(qsr_quic_lb_config_init(&config->quic_lb, 0, 3, 4, nullptr) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&config->routes, 0, 0, &server_id) == QSR_OK);
+  const uint8_t packet[] = {0x40, 0, 0xed, 0x79, 0x3a, 1, 2, 3, 4, 0xaa};
   close(reservation);
   const pid_t child = fork();
   ASSERT_TRUE(child >= 0);
@@ -1026,6 +1075,7 @@ static void test_quic_lb_routing(void) {
   qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
   ASSERT_TRUE(runtime != nullptr);
   qsr_config_default(&runtime->config);
+  runtime->config.max_initials_per_source = 0;
   ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 16) == QSR_OK);
   ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 1024) == QSR_OK);
   qsr_dataplane_t dp = {.runtime = runtime, .main_fd = -1, .epoll_fd = epoll_create1(EPOLL_CLOEXEC)};
@@ -1037,13 +1087,13 @@ static void test_quic_lb_routing(void) {
   const int a = bound_socket(&backend_a);
   const int b = bound_socket(&backend_b);
   ASSERT_TRUE(qsr_route_table_add(&runtime->config.routes, "a.test", "127.0.0.1",
-                                   ntohs(((struct sockaddr_in *)&backend_a)->sin_port), 0) == QSR_OK);
+                                   ntohs(((struct sockaddr_in *)&backend_a)->sin_port)) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_add(&runtime->config.routes, "b.test", "127.0.0.1",
-                                   ntohs(((struct sockaddr_in *)&backend_b)->sin_port), 0) == QSR_OK);
+                                   ntohs(((struct sockaddr_in *)&backend_b)->sin_port)) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
-  qsr_cid_codec_t key;
-  ASSERT_TRUE(qsr_cid_codec_init_from_hex(&key, "8f95f09245765f80256934e50c66207f") == QSR_OK);
-  ASSERT_TRUE(qsr_quic_lb_config_init(&runtime->config.quic_lb, 0, 3, 4, key.key) == QSR_OK);
+  const uint8_t key[16] = {0x8f, 0x95, 0xf0, 0x92, 0x45, 0x76, 0x5f, 0x80,
+                           0x25, 0x69, 0x34, 0xe5, 0x0c, 0x66, 0x20, 0x7f};
+  ASSERT_TRUE(qsr_quic_lb_config_init(&runtime->config.quic_lb, 0, 3, 4, key) == QSR_OK);
   ASSERT_TRUE(qsr_quic_lb_config_init(&runtime->config.quic_lb, 1, 3, 4, nullptr) == QSR_OK);
   const qsr_quic_lb_server_id_t id_a = {.bytes = {0xed, 0x79, 0x3a}, .len = 3};
   const qsr_quic_lb_server_id_t id_b = {.len = 3};
@@ -1076,18 +1126,19 @@ static void test_quic_lb_routing(void) {
   ASSERT_TRUE(recv(a, received, sizeof(received), 0) == sizeof(long_packet));
   ASSERT_TRUE(memcmp(long_packet, received, sizeof(long_packet)) == 0);
 
-  qsr_session_key_t tuple = qsr_session_tuple_key(&client, sizeof(struct sockaddr_in));
+  struct sockaddr_storage decoded;
+  socklen_t decoded_len = 0;
   long_packet[5] = 7; /* Explicit DCID length, not bytes of SCID/payload. */
-  ASSERT_TRUE(lookup_encoded_cid(&runtime->config, &runtime->sessions, long_packet, sizeof(long_packet), &tuple, 4) == nullptr);
+  ASSERT_TRUE(!lookup_quic_lb_cid(&runtime->config, long_packet, sizeof(long_packet), &client, &decoded, &decoded_len));
   uint8_t unknown[10];
   memcpy(unknown, packet_b, sizeof(unknown));
   unknown[1] = 0xe0;
-  ASSERT_TRUE(lookup_encoded_cid(&runtime->config, &runtime->sessions, unknown, sizeof(unknown), &tuple, 4) == nullptr);
+  ASSERT_TRUE(!lookup_quic_lb_cid(&runtime->config, unknown, sizeof(unknown), &client, &decoded, &decoded_len));
   unknown[1] = 0x40;
-  ASSERT_TRUE(lookup_encoded_cid(&runtime->config, &runtime->sessions, unknown, sizeof(unknown), &tuple, 4) == nullptr);
+  ASSERT_TRUE(!lookup_quic_lb_cid(&runtime->config, unknown, sizeof(unknown), &client, &decoded, &decoded_len));
   unknown[1] = 0x20;
   unknown[2] = 1;
-  ASSERT_TRUE(lookup_encoded_cid(&runtime->config, &runtime->sessions, unknown, sizeof(unknown), &tuple, 4) == nullptr);
+  ASSERT_TRUE(!lookup_quic_lb_cid(&runtime->config, unknown, sizeof(unknown), &client, &decoded, &decoded_len));
   /* One valid-size seed per decoder branch; ciphertext need not authenticate. */
   for (unsigned rotation = 0; rotation < 7; rotation++) {
     uint8_t seed[20] = {0};
@@ -1114,7 +1165,7 @@ static socklen_t numeric_address(const char *host, const char *port, struct sock
   return len;
 }
 
-/* SNI and encoded-CID routing must both pick the client's family, and one the transparent bind accepts. */
+/* SNI and QUIC-LB routing must both pick the client's family, and one the transparent bind accepts. */
 static void test_dual_stack_routing(void) {
   qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
   qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
@@ -1122,7 +1173,7 @@ static void test_dual_stack_routing(void) {
   qsr_config_t *config = &runtime->config;
   qsr_config_default(config);
   ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "dual", 8443, 7) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "dual", 8443) == QSR_OK);
   qsr_route_t *route = &config->routes.routes[0];
   route->backend_resolved = true;
   route->backend_addr_len = numeric_address("fd00::2", "8443", &route->backend_addr);
@@ -1138,10 +1189,6 @@ static void test_dual_stack_routing(void) {
   qsr_quic_initial_t initial;
   ASSERT_TRUE(qsr_quic_parse_initial(packet, sizeof(packet), &initial) == QSR_OK);
 
-  ASSERT_TRUE(qsr_cid_codec_init_from_hex(&config->cid_codec, "8f95f09245765f80256934e50c66207f") == QSR_OK);
-  const uint8_t nonce[QSR_CID_NONCE_LEN] = {1, 2, 3, 4, 5, 6, 7};
-  uint8_t encoded[1 + QSR_CID_ENCODED_LEN] = {0x40};
-  ASSERT_TRUE(qsr_cid_codec_encode(&config->cid_codec, 7, nonce, encoded + 1) == QSR_OK);
   const qsr_quic_lb_server_id_t server_id = {.bytes = {0xed, 0x79, 0x3a}, .len = 3};
   ASSERT_TRUE(qsr_quic_lb_config_init(&config->quic_lb, 1, 3, 4, nullptr) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&config->routes, 0, 1, &server_id) == QSR_OK);
@@ -1170,19 +1217,9 @@ static void test_dual_stack_routing(void) {
     socklen_t local_len = 0;
     ASSERT_TRUE(transparent_client_addr(&client, client_len, backend.ss_family, &local, &local_len) == 0);
 
-    const qsr_session_key_t tuple = qsr_session_tuple_key(&client, client_len);
-    config->quic_lb.enabled = false;
-    const qsr_session_t *session =
-        lookup_encoded_cid(config, &runtime->sessions, encoded, sizeof(encoded), &tuple, 1);
-    ASSERT_TRUE(session != nullptr && session->backend_addr_len == cases[i].backend_len &&
-                memcmp(&session->backend_addr, cases[i].backend, cases[i].backend_len) == 0);
-    /* Forget the tuple so the QUIC-LB result cannot be the codec's. */
-    qsr_session_table_free(&runtime->sessions);
-    ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
-    config->quic_lb.enabled = true;
-    session = lookup_encoded_cid(config, &runtime->sessions, quic_lb, sizeof(quic_lb), &tuple, 1);
-    ASSERT_TRUE(session != nullptr && session->backend_addr_len == cases[i].backend_len &&
-                memcmp(&session->backend_addr, cases[i].backend, cases[i].backend_len) == 0);
+    backend_len = 0;
+    ASSERT_TRUE(lookup_quic_lb_cid(config, quic_lb, sizeof(quic_lb), &client, &backend, &backend_len));
+    ASSERT_TRUE(backend_len == cases[i].backend_len && memcmp(&backend, cases[i].backend, backend_len) == 0);
   }
   qsr_session_table_free(&runtime->sessions);
   free(pending);
