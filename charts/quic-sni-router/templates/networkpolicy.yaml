@@ -23,6 +23,11 @@ spec:
     - ports:
         - protocol: UDP
           port: {{ include "quic-sni-router.containerPort" . | int }}
+    {{- with include "quic-sni-router.metricsPort" . }}
+    - ports:
+        - protocol: TCP
+          port: {{ . | int }}
+    {{- end }}
     {{- end }}
   egress:
     {{- if .Values.networkPolicy.egress }}

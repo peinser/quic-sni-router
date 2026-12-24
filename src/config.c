@@ -19,7 +19,11 @@
  *     transparent: false # Linux transparent source IP/port; restart required
  *   sessions:
  *     idleTimeout: 60s   # optional "s" suffix
- *     maxSessions: 100000
+ *     maxSessions: 250000
+ *     maxInitials: 10000 # per second, over all sources; 0 disables
+ *     maxInitialsPerSource: 2000 # per second, per IPv4 /24 or IPv6 /64; 0 disables
+ *   metrics:
+ *     listen: ":9090"    # Linux HTTP endpoint; optional, restart required
  *   routes:
  *     <sni>:
  *       host: <hostname-or-ip>
@@ -40,6 +44,8 @@ void qsr_config_default(qsr_config_t *config) {
   memcpy(config->listen_udp, default_listen, sizeof(default_listen));
   config->idle_timeout_seconds = 60U;
   config->max_sessions = QSR_MAX_SESSIONS_DEFAULT;
+  config->max_initials = QSR_MAX_INITIALS_DEFAULT;
+  config->max_initials_per_source = QSR_MAX_INITIALS_PER_SOURCE_DEFAULT;
   qsr_route_table_init(&config->routes);
 }
 
@@ -201,6 +207,10 @@ void qsr_config_default(qsr_config_t *config) {
       status = parse_u32(value, 1U, 86400U, &config->idle_timeout_seconds);
     } else if (strcmp(key, "maxSessions") == 0) {
       status = parse_size(value, 1U, (size_t)QSR_MAX_SESSIONS_DEFAULT * 10U, &config->max_sessions);
+    } else if (strcmp(key, "maxInitials") == 0) {
+      status = parse_size(value, 0U, UINT32_MAX, &config->max_initials);
+    } else if (strcmp(key, "maxInitialsPerSource") == 0) {
+      status = parse_size(value, 0U, UINT32_MAX, &config->max_initials_per_source);
     } else {
       return QSR_ERR_INVALID;
     }
@@ -247,7 +257,6 @@ static qsr_status_t parse_quic_lb_ids(yaml_document_t *doc, const yaml_node_t *n
   }
   char host[QSR_MAX_ADDR_LEN + 1U] = {0};
   uint16_t port = 0U;
-  uint8_t server_id = 0U;
   yaml_node_t *lb_ids = nullptr;
   for (yaml_node_pair_t *pair = node->data.mapping.pairs.start; pair < node->data.mapping.pairs.top; pair++) {
     yaml_node_t *k = yaml_document_get_node(doc, pair->key);
@@ -277,18 +286,6 @@ static qsr_status_t parse_quic_lb_ids(yaml_document_t *doc, const yaml_node_t *n
         return QSR_ERR_INVALID;
       }
       lb_ids = v;
-    } else if (strcmp(key, "serverId") == 0) {
-      char sid_text[8];
-      status = copy_scalar(v, sid_text, sizeof(sid_text));
-      if (status != QSR_OK) {
-        return status;
-      }
-      uint32_t sid = 0U;
-      status = parse_u32(sid_text, 1U, 255U, &sid);
-      if (status != QSR_OK) {
-        return status;
-      }
-      server_id = (uint8_t)sid;
     } else {
       return QSR_ERR_INVALID;
     }
@@ -296,7 +293,7 @@ static qsr_status_t parse_quic_lb_ids(yaml_document_t *doc, const yaml_node_t *n
   if (host[0] == '\0' || port == 0U) {
     return QSR_ERR_INVALID;
   }
-  const qsr_status_t status = qsr_route_table_add(&config->routes, sni, host, port, server_id);
+  const qsr_status_t status = qsr_route_table_add(&config->routes, sni, host, port);
   if (status != QSR_OK || lb_ids == nullptr) {
     return status;
   }
@@ -332,32 +329,20 @@ static qsr_status_t parse_quic_lb_ids(yaml_document_t *doc, const yaml_node_t *n
   return QSR_OK;
 }
 
-[[nodiscard]] static qsr_status_t parse_cid_encoding(yaml_document_t *doc, yaml_node_t *node, qsr_config_t *config) {
+[[nodiscard]] static qsr_status_t parse_metrics(yaml_document_t *doc, const yaml_node_t *node, qsr_config_t *config) {
   if (node == nullptr || node->type != YAML_MAPPING_NODE) {
     return QSR_ERR_INVALID;
   }
-  char key_hex[QSR_CID_KEY_LEN * 2U + 1U] = {0};
   for (yaml_node_pair_t *pair = node->data.mapping.pairs.start; pair < node->data.mapping.pairs.top; pair++) {
-    yaml_node_t *k = yaml_document_get_node(doc, pair->key);
-    yaml_node_t *v = yaml_document_get_node(doc, pair->value);
     char key[16];
-    qsr_status_t status = copy_scalar(k, key, sizeof(key));
-    if (status != QSR_OK) {
-      return status;
-    }
-    if (strcmp(key, "key") == 0) {
-      status = copy_scalar(v, key_hex, sizeof(key_hex));
-      if (status != QSR_OK) {
-        return status;
-      }
-    } else {
+    if (copy_scalar(yaml_document_get_node(doc, pair->key), key, sizeof(key)) != QSR_OK ||
+        strcmp(key, "listen") != 0 ||
+        copy_scalar(yaml_document_get_node(doc, pair->value), config->metrics_listen,
+                    sizeof(config->metrics_listen)) != QSR_OK) {
       return QSR_ERR_INVALID;
     }
   }
-  if (key_hex[0] == '\0') {
-    return QSR_ERR_INVALID;
-  }
-  return qsr_cid_codec_init_from_hex(&config->cid_codec, key_hex);
+  return QSR_OK;
 }
 
 [[nodiscard]] static qsr_status_t parse_routes(yaml_document_t *doc, yaml_node_t *node, qsr_config_t *config) {
@@ -404,7 +389,7 @@ static qsr_status_t parse_quic_lb(yaml_document_t *doc, yaml_node_t *node, qsr_q
     size_t sid_len = 0;
     size_t nonce_len = 0;
     unsigned seen = 0;
-    qsr_cid_codec_t parsed_key = {0};
+    uint8_t parsed_key[16];
     for (yaml_node_pair_t *field = entry->data.mapping.pairs.start; field < entry->data.mapping.pairs.top; field++) {
       char name[32];
       char value[33];
@@ -425,7 +410,12 @@ static qsr_status_t parse_quic_lb(yaml_document_t *doc, yaml_node_t *node, qsr_q
         status = parse_size(value, 4, 18, &nonce_len);
       } else if (strcmp(name, "key") == 0) {
         bit = 8;
-        status = qsr_cid_codec_init_from_hex(&parsed_key, value);
+        size_t key_len = 0;
+        status = strlen(value) == 2U * sizeof(parsed_key) &&
+                         OPENSSL_hexstr2buf_ex(parsed_key, sizeof(parsed_key), &key_len, value, '\0') == 1 &&
+                         key_len == sizeof(parsed_key)
+                     ? QSR_OK
+                     : QSR_ERR_INVALID;
       } else {
         return QSR_ERR_INVALID;
       }
@@ -435,7 +425,7 @@ static qsr_status_t parse_quic_lb(yaml_document_t *doc, yaml_node_t *node, qsr_q
       seen |= bit;
     }
     if ((seen & 7U) != 7U || qsr_quic_lb_config_init(lb, (uint8_t)rotation, (uint8_t)sid_len, (uint8_t)nonce_len,
-                                                    parsed_key.enabled ? parsed_key.key : nullptr) != QSR_OK) {
+                                                    (seen & 8U) != 0 ? parsed_key : nullptr) != QSR_OK) {
       return QSR_ERR_INVALID;
     }
   }
@@ -465,12 +455,12 @@ static qsr_status_t parse_quic_lb(yaml_document_t *doc, yaml_node_t *node, qsr_q
       status = parse_sessions(doc, v, config);
     } else if (strcmp(key, "routes") == 0) {
       status = parse_routes(doc, v, config);
-    } else if (strcmp(key, "cidEncoding") == 0) {
-      status = parse_cid_encoding(doc, v, config);
     } else if (strcmp(key, "quicLb") == 0) {
       status = parse_quic_lb(doc, v, &config->quic_lb);
     } else if (strcmp(key, "logging") == 0) {
       status = parse_logging(doc, v, config);
+    } else if (strcmp(key, "metrics") == 0) {
+      status = parse_metrics(doc, v, config);
     } else {
       return QSR_ERR_INVALID;
     }
@@ -478,15 +468,9 @@ static qsr_status_t parse_quic_lb(yaml_document_t *doc, yaml_node_t *node, qsr_q
       return status;
     }
   }
-  if (config->quic_lb.enabled && config->cid_codec.enabled) {
-    return QSR_ERR_INVALID; /* Formats overlap: never guess which codec owns a CID. */
-  }
   bool mapped[QSR_QUIC_LB_CONFIGS] = {false};
   for (size_t r = 0; r < config->routes.count; r++) {
     const qsr_route_t *route = &config->routes.routes[r];
-    if (config->quic_lb.enabled && route->server_id != 0) {
-      return QSR_ERR_INVALID;
-    }
     for (size_t c = 0; c < QSR_QUIC_LB_CONFIGS; c++) {
       const uint8_t len = route->quic_lb_ids[c].len;
       if (len != 0) {

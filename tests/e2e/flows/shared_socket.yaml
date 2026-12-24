@@ -1,0 +1,17 @@
+listen:
+  udp: ":443"
+routes:
+  a.test:
+    host: shared-socket-peer
+    port: 8451
+  b.test:
+    host: shared-socket-peer
+    port: 8452
+  c.test:
+    host: shared-socket-peer
+    port: 8453
+  d.test:
+    host: shared-socket-peer
+    port: 8454
+logging:
+  connections: true

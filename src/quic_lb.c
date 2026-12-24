@@ -11,7 +11,7 @@ static int aes_key_error;
 static void free_aes(void *ctx) { EVP_CIPHER_CTX_free(ctx); }
 static void create_aes_key(void) { aes_key_error = pthread_key_create(&aes_key, free_aes); }
 
-/* Same thread-owned context pattern as cid_codec.c; reload copies only key
+/* Each calling thread owns one reusable context. Reload copies only key
  * bytes, never mutable OpenSSL objects shared with the dataplane. */
 static EVP_CIPHER_CTX *aes_context(const uint8_t key[16], bool encrypt) {
   if (pthread_once(&aes_once, create_aes_key) != 0 || aes_key_error != 0) {

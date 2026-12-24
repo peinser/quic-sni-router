@@ -21,8 +21,6 @@ The benchmark covers route lookup, session CID lookup, flow tuple lookup, and CR
 
 The Linux runtime uses `epoll` plus `recvmmsg`/`sendmmsg`. An earlier `io_uring` path was synchronous (submit then wait per packet) and strictly slower than the batched syscall path; it has been removed. A proper async rewrite using multishot recv, registered buffers, and IORING_RECV_MULTISHOT is the right way to revisit and is tracked as future work.
 
-Future benchmark work should add a Linux-only loopback benchmark that drives the full UDP router with synthetic QUIC datagrams to measure end-to-end p99 latency at varying flow counts.
-
 Production builds should start with `-DCMAKE_BUILD_TYPE=Release`, which normally maps to `-O3 -DNDEBUG` for Clang/GCC. For dedicated Ryzen hosts, compare the default build with `-DQSR_CPU_TARGET=native -DQSR_ENABLE_LTO=ON`, or use an explicit Ryzen target such as `znver3` or `znver4` when the fleet generation is known. Keep published container images architecture-neutral unless every target host supports the selected CPU features.
 
 ## Reference numbers
@@ -49,6 +47,58 @@ Two things to note when reading these vs older snapshots:
 
 - **Session CID lookup is ~2x slower than the pre-SipHash baseline (~10 ns/op with FNV-1a).** This is the cost of swapping FNV for SipHash-2-4 to defeat hash-flooding attacks on the open-addressed table. Net trade is correct: ~10 ns of additional CPU per session lookup, in exchange for collision-forcing becoming cryptographically infeasible. See [threat-model.md](threat-model.md).
 - **The bench measures pre-populated-table lookup paths.** It does not measure the per-packet hot-path peek (`learn_long_header_cids` / `lookup_rebound_initial`) optimisations or the combined-walk insert (`qsr_session_table_put`); those are quantified by reasoning about the eliminated work (~10 ns/packet steady-state for the peek, ~2x fewer hashes per insert).
+
+## Forwarding benchmark
+
+`bench_forward` (Linux, part of `make benchmark`) starts the real router on
+loopback, opens flows with a real Initial, and measures round-trip latency and
+saturated client-to-backend throughput with 1200-byte packets. "Router CPU" is
+the router process's CPU time divided by the packets the backend received.
+
+Clang Release build, Linux/aarch64 in a Docker Desktop VM on a shared laptop, two alternating runs
+of each build:
+
+| Measurement | Before connection-aware flows | After |
+| --- | ---: | ---: |
+| Round trip, direct, p50 | 1.4 us | 1.4-1.5 us |
+| Round trip through the router, p50 | 81-83 us | 82-86 us |
+| Round trip through the router, p99 | 119-153 us | 109-117 us |
+| 1 flow | 1.05-1.06 M packets/s, 0.94-0.95 us CPU | 0.94-1.04 M packets/s, 0.96-1.04 us CPU |
+| 100 flows | 0.63-0.65 M packets/s, 1.55-1.59 us CPU | 0.66 M packets/s, 1.50-1.52 us CPU |
+| 1000 flows | 0.60-0.62 M packets/s, 1.62-1.66 us CPU | 0.61-0.63 M packets/s, 1.59-1.65 us CPU |
+
+The ranges mostly overlap; the single-flow case may be a few percent slower. The
+round trip through the router is dominated by process wake-ups in the VM, not by
+router CPU time. Loopback has no NIC, so do not read these as line-rate figures.
+
+Adding several flows per client and the limit for all sources did not change
+these figures: 1.05 M, 0.65 M and 0.61 M packets/s at 1, 100 and 1000 flows,
+against 1.08 M, 0.66 M and 0.60 M before, measured in one run each.
+
+## Flood measurement
+
+A router on loopback, pinned to one core of the same VM, receives one valid
+Initial over and over from random addresses in 45,000 /24 networks, while 20
+established connections send pings, move to a new address, and new clients
+connect without retrying. "Before" is the version with only the per-source limit.
+Both ran back to back while the laptop was throttled to about half its speed,
+"after" with `sessions.maxInitials: 5000`. With the default of 10000, the same
+throttled machine answered all 1,440 pings at 50,000/s and 695 of 700 at
+200,000/s, at 90-95% CPU, and evicted 4,000-7,000 flows.
+
+| | 50,000/s before | 50,000/s after | 200,000/s before | 200,000/s after |
+| --- | ---: | ---: | ---: | ---: |
+| Established pings answered | 30 of 40 | all 7,320 | 4 of 20 | all 8,260 |
+| Ping p50 | 47.5 ms | 0.32 ms | 51.8 ms | 0.30 ms |
+| NAT rebinds recovered | 18 of 20 | 20 of 20 | 18 of 20 | 20 of 20 |
+| New clients, familiar network | 15 of 60 | 60 of 60 | 5 of 60 | 60 of 60 |
+| New clients, other networks | 9 of 60 | 23 of 60 | 2 of 60 | 0 of 60 |
+| Flows evicted | 155,839 | 0 | 147,555 | 0 |
+| Router CPU | 96% | 56% | 98% | 83% |
+
+With 50,000 incomplete ClientHellos per second instead, and clients whose
+ClientHello arrives in two datagrams 0.6 s apart with the SNI in the last one,
+new connections from a familiar network went from 0 of 60 to 58 of 60.
 
 ## Docker loadtest results
 
@@ -96,6 +146,13 @@ Re-run after the zero-copy send batching (send queue holds borrowed pointers int
 
 Persistent throughput is up ~14% and p99 down ~24% versus the immediately preceding run; that path forwards two datagrams per request (client and backend direction) and previously paid a payload memcpy for each. Fresh-connection mode is unchanged, as expected: it is dominated by the Python client's handshake crypto, not router CPU. The synthetic table-lookup microbenchmarks are also unchanged (medians ~49 / ~19 / ~17 / ~139 ns/op), as none of these changes touch the lookup paths.
 
+Re-run with connection-aware flows, the per-source limit and the larger tables (image build, Docker Desktop VM):
+
+| Mode | Backends | Workers | Path | Result |
+| --- | ---: | ---: | --- | --- |
+| Fresh connections | 10 | 10 | Router | `2624/2624`, 0 failures, 0 misroutes, 87.2 req/s, p50 111.1ms / p99 165.0ms |
+| Persistent sessions | 10 | 10 | Router | `285639/285639`, 0 failures, 0 misroutes, 9480.1 req/s, p50 1.0ms / p99 1.5ms |
+
 Before the backend-DCID fix, the same 2-backend fresh-connection routed test collapsed to roughly 13 req/s with timeouts, while direct stayed near 98 req/s. That regression was not crypto cost; it was incorrect backend return routing through an ambiguous shared backend tuple.
 
 Useful commands:
@@ -112,14 +169,9 @@ QSR_LOADTEST_PACKET_DEBUG=1 make test-loadtest
 ## What this benchmark is and isn't
 
 - **Is**: a CPU baseline for the user-space critical-path operations (hashing, probing, parsing).
-- **Isn't**: an end-to-end test. A real production p99 latency measurement requires driving the live UDP loop (recv/process/send) under representative concurrency.
+- **Isn't**: a production capacity figure. The forwarding benchmark drives the real UDP loop, but over loopback with the sender, router and receiver on one machine.
 
 ## Future work
 
-A Linux-only loopback bench that drives the full UDP router with synthetic QUIC datagrams (matching real Initial packet shapes and realistic short-header rates) would measure end-to-end p99 at varying flow counts. Worth doing once the metrics endpoint (see [ROADMAP.md](../ROADMAP.md)) is wired so we can correlate latency with active session counts.
-
-Known performance gaps to close before stronger production performance claims:
-
 - Quantify the resolved backend-address hash index under large route counts and high backend-return packet rates.
-- Add dataplane counters for tuple hits, CID hits, backend-DCID hits, Initial decrypts, drops, pending-Initial evictions, session pressure evictions, incremental-expiry work, send failures, and socket-buffer clamp results.
-- Add an end-to-end loopback benchmark outside Docker to separate router cost from Python/aioquic backend cost.
+- Repeat the forwarding benchmark on separate hosts with physical NICs.

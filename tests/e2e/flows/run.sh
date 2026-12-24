@@ -9,7 +9,7 @@ router_image="${project}-router:latest"
 http3_image="${project}-http3:latest"
 
 cleanup() {
-  docker rm -f "${project}-client" "${project}-router" "${project}-backend" >/dev/null 2>&1 || true
+  docker rm -f "${project}-client" "${project}-router" "${project}-backend" "${project}-peer" "${project}-peer-router" >/dev/null 2>&1 || true
   docker network rm "${network}" >/dev/null 2>&1 || true
 }
 
@@ -17,6 +17,8 @@ dump_logs() {
   docker logs "${project}-router" >&2 2>&1 || true
   docker logs "${project}-backend" >&2 2>&1 || true
   docker logs "${project}-client" >&2 2>&1 || true
+  docker logs "${project}-peer-router" >&2 2>&1 || true
+  docker logs "${project}-peer" >&2 2>&1 || true
 }
 trap 'rc=$?; if [ ${rc} -ne 0 ]; then dump_logs; fi; cleanup' EXIT
 
@@ -53,3 +55,13 @@ if ! docker run --name "${project}-client" --network "${network}" \
   dump_logs
   exit 1
 fi
+
+# One client socket with a connection to each of four backends.
+docker run -d --name "${project}-peer" --network "${network}" --network-alias shared-socket-peer \
+  "${http3_image}" python /app/shared_socket_check.py --router-host shared-socket-router >/dev/null
+docker create --name "${project}-peer-router" --network "${network}" --network-alias shared-socket-router \
+  "${router_image}" /config/router.yaml >/dev/null
+docker cp shared_socket.yaml "${project}-peer-router:/config/router.yaml"
+docker start "${project}-peer-router" >/dev/null
+[ "$(docker wait "${project}-peer")" = 0 ]
+docker logs "${project}-peer"

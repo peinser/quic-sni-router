@@ -10,6 +10,7 @@ QSR_ENABLE_LTO ?= OFF
 QSR_ENABLE_PACKET_DEBUG ?= OFF
 DOCKER ?= docker
 CLANG ?= clang
+FUZZ_SECONDS ?= 60
 
 .PHONY: help configure build format lint test test-e2e test-e2e-flows test-e2e-fragmented test-e2e-idle test-e2e-rebind test-e2e-reverse test-e2e-reload test-e2e-ipv6-routing test-loadtest fuzz-smoke sanitize benchmark benchmark-native docker-build clean
 
@@ -76,7 +77,7 @@ test-e2e-transparent: build ## Run netns transparent-mode return-path test
 test-loadtest: ## Run Docker loadtest (10 backends, sustained concurrent QUIC)
 	tests/e2e/loadtest/run.sh
 
-fuzz-smoke: ## Build fuzzers and run a short smoke test
+fuzz-smoke: ## Build fuzzers and run each for FUZZ_SECONDS (default 60)
 	@set -e; if ! printf '%s\n' 'int LLVMFuzzerTestOneInput(const unsigned char *data, unsigned long size) { (void)data; (void)size; return 0; }' | $(CLANG) -fsanitize=fuzzer -x c - -o /tmp/qsr-fuzzer-check >/dev/null 2>&1; then \
 		echo "libFuzzer runtime is unavailable for $(CLANG); run this target in the devcontainer or CI"; \
 		if [ -n "$$GITHUB_ACTIONS" ]; then exit 1; fi; \
@@ -89,10 +90,10 @@ fuzz-smoke: ## Build fuzzers and run a short smoke test
 		cmake --build $(BUILD_DIR)-fuzz; \
 		mkdir -p $(BUILD_DIR)-fuzz/corpus/initial $(BUILD_DIR)-fuzz/corpus/frames $(BUILD_DIR)-fuzz/corpus/tls $(BUILD_DIR)-fuzz/corpus/quic_lb; \
 		$(BUILD_DIR)-fuzz/qsr_dataplane_tests $(BUILD_DIR)-fuzz/corpus; \
-		$(BUILD_DIR)-fuzz/fuzz_quic_initial -runs=1000 $(BUILD_DIR)-fuzz/corpus/initial; \
-		$(BUILD_DIR)-fuzz/fuzz_quic_frames -runs=1000 $(BUILD_DIR)-fuzz/corpus/frames; \
-		$(BUILD_DIR)-fuzz/fuzz_tls_client_hello -runs=1000 $(BUILD_DIR)-fuzz/corpus/tls; \
-		$(BUILD_DIR)-fuzz/fuzz_quic_lb -runs=1000 $(BUILD_DIR)-fuzz/corpus/quic_lb; \
+		$(BUILD_DIR)-fuzz/fuzz_quic_initial -max_total_time=$(FUZZ_SECONDS) $(BUILD_DIR)-fuzz/corpus/initial; \
+		$(BUILD_DIR)-fuzz/fuzz_quic_frames -max_total_time=$(FUZZ_SECONDS) $(BUILD_DIR)-fuzz/corpus/frames; \
+		$(BUILD_DIR)-fuzz/fuzz_tls_client_hello -max_total_time=$(FUZZ_SECONDS) $(BUILD_DIR)-fuzz/corpus/tls; \
+		$(BUILD_DIR)-fuzz/fuzz_quic_lb -max_total_time=$(FUZZ_SECONDS) $(BUILD_DIR)-fuzz/corpus/quic_lb; \
 	fi
 
 sanitize: ## Run unit tests under ASAN/UBSAN
@@ -104,7 +105,7 @@ sanitize: ## Run unit tests under ASAN/UBSAN
 	cmake --build $(BUILD_DIR)-sanitize
 	ctest --test-dir $(BUILD_DIR)-sanitize --output-on-failure
 
-benchmark: ## Run synthetic dataplane benchmarks
+benchmark: ## Run table lookup and loopback forwarding benchmarks
 	@if [ -f "$(BUILD_DIR)-bench/CMakeCache.txt" ] && ! grep -q "^CMAKE_HOME_DIRECTORY:INTERNAL=$$(pwd)$$" "$(BUILD_DIR)-bench/CMakeCache.txt"; then \
 		echo "Removing stale CMake cache in $(BUILD_DIR)-bench"; \
 		cmake -E rm -rf "$(BUILD_DIR)-bench"; \
@@ -112,6 +113,11 @@ benchmark: ## Run synthetic dataplane benchmarks
 	cmake -S . -B $(BUILD_DIR)-bench $(if $(CMAKE_GENERATOR),-G $(CMAKE_GENERATOR),) -DCMAKE_BUILD_TYPE=Release -DQSR_BUILD_BENCHMARKS=ON -DQSR_CPU_TARGET=$(QSR_CPU_TARGET) -DQSR_ENABLE_LTO=$(QSR_ENABLE_LTO) -DQSR_ENABLE_PACKET_DEBUG=$(QSR_ENABLE_PACKET_DEBUG)
 	cmake --build $(BUILD_DIR)-bench
 	$(BUILD_DIR)-bench/bench_dataplane
+	@if [ -x "$(BUILD_DIR)-bench/bench_forward" ]; then \
+		mkdir -p $(BUILD_DIR)-bench/corpus/initial $(BUILD_DIR)-bench/corpus/frames $(BUILD_DIR)-bench/corpus/tls $(BUILD_DIR)-bench/corpus/quic_lb; \
+		$(BUILD_DIR)-bench/qsr_dataplane_tests $(BUILD_DIR)-bench/corpus >/dev/null 2>&1 && \
+		$(BUILD_DIR)-bench/bench_forward $(BUILD_DIR)-bench/quic-sni-router $(BUILD_DIR)-bench/corpus/initial/connection-a; \
+	fi
 
 benchmark-native: ## Run benchmarks with host CPU tuning and LTO
 	$(MAKE) benchmark QSR_CPU_TARGET=native QSR_ENABLE_LTO=ON BUILD_DIR=$(BUILD_DIR)-native

@@ -97,8 +97,8 @@ void test_quic_lb(void) {
 
   qsr_route_table_t table;
   qsr_route_table_init(&table);
-  ASSERT_TRUE(qsr_route_table_add(&table, "one.test", "127.0.0.1", 8443, 0) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_add(&table, "two.test", "127.0.0.1", 8444, 0) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_add(&table, "one.test", "127.0.0.1", 8443) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_add(&table, "two.test", "127.0.0.1", 8444) == QSR_OK);
   /* All-zero IDs and the same ID in separate configurations are legal. */
   ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&table, 0, 6, &decoded) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&table, 1, 5, &decoded) == QSR_OK);

@@ -40,7 +40,6 @@ if(QSR_ENABLE_LTO AND NOT QSR_ENABLE_SANITIZERS)
 endif()
 
 add_library(qsr_core
-  src/cid_codec.c
   src/config.c
   src/flow_table.c
   src/hash.c
@@ -86,7 +85,6 @@ qsr_apply_release_optimizations(quic-sni-router)
 enable_testing()
 
 add_executable(qsr_unit_tests
-  tests/unit/test_cid_codec.c
   tests/unit/test_config.c
   tests/unit/test_flow_table.c
   tests/unit/test_hash.c
@@ -135,4 +133,9 @@ if(QSR_BUILD_BENCHMARKS)
     -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror
   )
   qsr_apply_release_optimizations(bench_dataplane)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(bench_forward tests/bench/bench_forward.c)
+    target_compile_definitions(bench_forward PRIVATE _GNU_SOURCE)
+    target_compile_options(bench_forward PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror)
+  endif()
 endif()

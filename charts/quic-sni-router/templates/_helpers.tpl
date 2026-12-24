@@ -84,6 +84,17 @@ Deployment, NetworkPolicy and the rendered router.yaml never drift apart.
 {{- end -}}
 
 {{/*
+TCP port of the metrics endpoint, derived from config.metrics.listen. Empty when
+the endpoint is off, or when the chart does not write the router's config and so
+cannot know whether it is on.
+*/}}
+{{- define "quic-sni-router.metricsPort" -}}
+{{- if and .Values.configMap.create (not .Values.existingSecret) -}}
+{{- regexReplaceAll "^.*:" ((.Values.config.metrics).listen | default "") "" -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
 ConfigMap name (own or external).
 */}}
 {{- define "quic-sni-router.configMapName" -}}

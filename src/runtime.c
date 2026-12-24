@@ -318,6 +318,10 @@ static void apply_reload(qsr_runtime_t *runtime, const qsr_config_t *candidate) 
     (void)fprintf(stderr, "reload: sessions.maxSessions change ignored (requires restart): %zu -> %zu\n",
                   runtime->config.max_sessions, new_config.max_sessions);
   }
+  if (strcmp(new_config.metrics_listen, runtime->config.metrics_listen) != 0) {
+    (void)fprintf(stderr, "reload: metrics.listen change ignored (requires restart): \"%s\" -> \"%s\"\n",
+                  runtime->config.metrics_listen, new_config.metrics_listen);
+  }
   if (new_config.transparent != runtime->config.transparent) {
     (void)fprintf(stderr, "reload: listen.transparent change ignored (requires restart): %s -> %s\n",
                   runtime->config.transparent ? "true" : "false", new_config.transparent ? "true" : "false");
@@ -342,11 +346,6 @@ static void apply_reload(qsr_runtime_t *runtime, const qsr_config_t *candidate) 
     (void)fprintf(stderr, "reload: %zu sessions and %zu flows evicted (backends removed)\n", evicted, flows_evicted);
   }
 
-  if (runtime->config.cid_codec.enabled != new_config.cid_codec.enabled ||
-      (new_config.cid_codec.enabled &&
-       memcmp(runtime->config.cid_codec.key, new_config.cid_codec.key, sizeof(new_config.cid_codec.key)) != 0)) {
-    (void)fprintf(stderr, "reload: cidEncoding updated (enabled=%d)\n", new_config.cid_codec.enabled ? 1 : 0);
-  }
   if (runtime->config.log_connections != new_config.log_connections) {
     (void)fprintf(stderr, "reload: logging.connections=%s\n", new_config.log_connections ? "on" : "off");
   }
@@ -354,7 +353,9 @@ static void apply_reload(qsr_runtime_t *runtime, const qsr_config_t *candidate) 
   /* Atomic from the dataplane's point of view: we're single-threaded. */
   runtime->config.routes = new_config.routes;
   runtime->config.idle_timeout_seconds = new_config.idle_timeout_seconds;
-  runtime->config.cid_codec = new_config.cid_codec;
+  runtime->flows.idle_timeout_seconds = (time_t)new_config.idle_timeout_seconds;
+  runtime->config.max_initials = new_config.max_initials;
+  runtime->config.max_initials_per_source = new_config.max_initials_per_source;
   runtime->config.quic_lb = new_config.quic_lb;
   runtime->config.log_connections = new_config.log_connections;
   (void)fprintf(stderr, "reload: ok (%zu routes total)\n", runtime->config.routes.count);
@@ -372,13 +373,39 @@ static void *load_candidate(void *userdata) {
 #endif /* __linux__ */
 
 /*
- * Each QUIC connection creates roughly four session-table entries (forward
- * tuple, DCID alias, server-SCID alias, DCID+SCID pair) but exactly one flow,
- * so the flow table is sized at a quarter of maxSessions. The floor keeps
+ * A QUIC connection has two or three session-table entries (the client tuple and
+ * the CIDs its backend chose), one more for each address it moved from, and one
+ * flow, so the flow table is sized at a quarter of maxSessions. The floor keeps
  * small dev configs usable.
  */
 enum : size_t { QSR_FLOWS_PER_SESSION_DIVISOR = 4U };
 enum : size_t { QSR_FLOW_CAPACITY_MIN = 256U };
+
+/*
+ * Outside transparent mode every flow occupies one ephemeral UDP port. Close to
+ * exhaustion the kernel searches the whole range for each new socket, so keep a
+ * tenth free. Returns SIZE_MAX when the range is unknown.
+ */
+static size_t flow_port_budget(void) {
+#ifdef __linux__
+  FILE *range = fopen("/proc/sys/net/ipv4/ip_local_port_range", "re");
+  if (range == nullptr) {
+    /* cppcheck-suppress resourceLeak ; range is nullptr, nothing to close. */
+    return SIZE_MAX;
+  }
+  char text[64] = {0};
+  const bool read_ok = fgets(text, sizeof(text), range) != nullptr;
+  (void)fclose(range);
+  char *end = nullptr;
+  const unsigned long low = strtoul(text, &end, 10);
+  const unsigned long high = strtoul(end, nullptr, 10);
+  if (read_ok && low > 0U && high >= low && high <= 65535U) {
+    const size_t ports = high - low + 1U;
+    return ports - ports / 10U;
+  }
+#endif
+  return SIZE_MAX;
+}
 
 qsr_status_t qsr_runtime_init(qsr_runtime_t *runtime, const qsr_config_t *config, const char *config_path) {
   if (runtime == nullptr || config == nullptr) {
@@ -400,11 +427,20 @@ qsr_status_t qsr_runtime_init(qsr_runtime_t *runtime, const qsr_config_t *config
   if (flow_capacity < QSR_FLOW_CAPACITY_MIN) {
     flow_capacity = QSR_FLOW_CAPACITY_MIN;
   }
+  const size_t port_budget = runtime->config.transparent ? SIZE_MAX : flow_port_budget();
+  if (flow_capacity > port_budget) {
+    (void)fprintf(stderr,
+                  "socket: flow capacity limited to %zu (maxSessions allows %zu); widen net.ipv4.ip_local_port_range "
+                  "to raise it\n",
+                  port_budget, flow_capacity);
+    flow_capacity = port_budget;
+  }
   status = qsr_flow_table_init(&runtime->flows, flow_capacity);
   if (status != QSR_OK) {
     qsr_session_table_free(&runtime->sessions);
     return status;
   }
+  runtime->flows.idle_timeout_seconds = (time_t)runtime->config.idle_timeout_seconds;
 #ifdef __linux__
   runtime->inotify_fd = setup_inotify_watch(config_path);
 #else

@@ -58,15 +58,19 @@ is an error. Duplicate configurations, duplicate mappings, mismatched ID lengths
 unknown fields, and configurations with no mapped route are rejected. Configuration
 and route order in the YAML file does not matter.
 
-`quicLb` and the qsr-specific `cidEncoding` mode are mutually exclusive. Use
-`quicLbServerIds` here; the old numeric `serverId` is for `cidEncoding` only.
-This avoids guessing between overlapping wire formats.
-
 ## Routing and rotation
 
 A successfully decoded ID that maps to a configured backend takes precedence
-over tuple state, for both short and long headers. It can therefore route an
-unobserved server CID after NAT rebinding or CID rotation. Long-header extraction
+over tuple state, for short headers and for long headers other than fresh
+Initials. It can therefore route an unobserved server CID after NAT rebinding or
+CID rotation.
+
+The first Initial of a connection carries a random CID chosen by the client,
+which can decode to an assigned server ID by accident. An Initial therefore goes
+by a CID the router has seen a backend issue, or by its connection's original CID, then
+by SNI. The decoded ID is used only when the Initial does not decrypt with keys
+derived from its own destination CID, as happens for later Initials of a
+connection whose state was lost. Long-header extraction
 uses the QUIC invariant fields, even for unknown versions and without assuming
 the version-specific fixed bit.
 
@@ -96,8 +100,7 @@ continues to close its flows under the existing hard-cutover policy.
 QUIC-LB encryption provides privacy, **not CID authentication**. Any sufficiently
 long ciphertext under an active configuration decodes to some server ID. Unknown
 IDs fall back to ordinary routing; an ID that happens to be assigned routes to
-that backend, even in a client-generated Initial. Use a sparse ID space (for
-example three or more bytes), and retain backend TLS/QUIC authentication and
+that backend. Use a sparse ID space (for example three or more bytes), and retain backend TLS/QUIC authentication and
 anti-amplification. CIDs are routing hints, not authorization credentials. The
 unencrypted mode exposes server IDs and makes selecting a backend trivial.
 
