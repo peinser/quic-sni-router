@@ -24,9 +24,10 @@ static uint64_t hash_backend(const struct sockaddr_storage *addr, socklen_t addr
   return qsr_hash_bytes(buf, 1U + addr_len);
 }
 
-static bool backend_equals(const qsr_route_t *route, const struct sockaddr_storage *addr, socklen_t addr_len) {
-  return route->backend_resolved && route->backend_addr_len == addr_len &&
-         memcmp(&route->backend_addr, addr, addr_len) == 0;
+static bool route_has_backend(const qsr_route_t *route, const struct sockaddr_storage *addr, socklen_t addr_len) {
+  return route->backend_resolved &&
+         ((route->backend_addr_len == addr_len && memcmp(&route->backend_addr, addr, addr_len) == 0) ||
+          (route->alternate_addr_len == addr_len && memcmp(&route->alternate_addr, addr, addr_len) == 0));
 }
 
 static bool normalize_hostname(const char *input, char *out, size_t out_len) {
@@ -68,33 +69,31 @@ void qsr_route_table_init(qsr_route_table_t *table) {
   memset(table, 0, sizeof(*table));
   for (size_t i = 0U; i < QSR_ROUTE_BUCKETS; i++) {
     table->buckets[i] = SIZE_MAX;
-    table->backend_buckets[i] = SIZE_MAX;
     for (size_t c = 0; c < QSR_QUIC_LB_CONFIGS; c++) {
       table->quic_lb_index[c][i] = SIZE_MAX;
     }
+  }
+  for (size_t i = 0U; i < QSR_BACKEND_BUCKETS; i++) {
+    table->backend_buckets[i] = SIZE_MAX;
   }
   for (size_t i = 0U; i < sizeof(table->server_id_index) / sizeof(table->server_id_index[0]); i++) {
     table->server_id_index[i] = SIZE_MAX;
   }
 }
 
-static qsr_status_t backend_index_put(qsr_route_table_t *table, size_t route_index) {
-  const qsr_route_t *route = &table->routes[route_index];
-  if (!route->backend_resolved || route->backend_addr_len == 0U) {
-    return QSR_ERR_INVALID;
-  }
-  size_t bucket = (size_t)(hash_backend(&route->backend_addr, route->backend_addr_len) % QSR_ROUTE_BUCKETS);
-  for (size_t probes = 0U; probes < QSR_ROUTE_BUCKETS; probes++) {
+static qsr_status_t backend_index_put(qsr_route_table_t *table, size_t route_index,
+                                      const struct sockaddr_storage *addr, socklen_t addr_len) {
+  size_t bucket = (size_t)(hash_backend(addr, addr_len) % QSR_BACKEND_BUCKETS);
+  for (size_t probes = 0U; probes < QSR_BACKEND_BUCKETS; probes++) {
     const size_t existing = table->backend_buckets[bucket];
     if (existing == SIZE_MAX) {
       table->backend_buckets[bucket] = route_index;
       return QSR_OK;
     }
-    if (existing < table->count && backend_equals(&table->routes[existing], &route->backend_addr,
-                                                  route->backend_addr_len)) {
+    if (existing < table->count && route_has_backend(&table->routes[existing], addr, addr_len)) {
       return QSR_OK;
     }
-    bucket = (bucket + 1U) % QSR_ROUTE_BUCKETS;
+    bucket = (bucket + 1U) % QSR_BACKEND_BUCKETS;
   }
   return QSR_ERR_FULL;
 }
@@ -232,25 +231,40 @@ bool qsr_route_table_has_backend(const qsr_route_table_t *table, const struct so
   if (table == nullptr || addr == nullptr || addr_len == 0U || addr_len > sizeof(*addr)) {
     return false;
   }
-  size_t bucket = (size_t)(hash_backend(addr, addr_len) % QSR_ROUTE_BUCKETS);
-  for (size_t probes = 0U; probes < QSR_ROUTE_BUCKETS; probes++) {
+  size_t bucket = (size_t)(hash_backend(addr, addr_len) % QSR_BACKEND_BUCKETS);
+  for (size_t probes = 0U; probes < QSR_BACKEND_BUCKETS; probes++) {
     const size_t route_index = table->backend_buckets[bucket];
     if (route_index == SIZE_MAX) {
       return false;
     }
-    if (route_index < table->count && backend_equals(&table->routes[route_index], addr, addr_len)) {
+    if (route_index < table->count && route_has_backend(&table->routes[route_index], addr, addr_len)) {
       return true;
     }
-    bucket = (bucket + 1U) % QSR_ROUTE_BUCKETS;
+    bucket = (bucket + 1U) % QSR_BACKEND_BUCKETS;
   }
   return false;
 }
 
-qsr_status_t qsr_route_table_resolve(qsr_route_table_t *table) {
+void qsr_route_select_backend(const qsr_route_t *route, const struct sockaddr_storage *client,
+                              struct sockaddr_storage *backend, socklen_t *backend_len) {
+  const bool client_is_ipv4 = client->ss_family == AF_INET ||
+                              (client->ss_family == AF_INET6 &&
+                               IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)client)->sin6_addr));
+  const sa_family_t family = client_is_ipv4 ? AF_INET : AF_INET6;
+  if (route->alternate_addr_len != 0U && route->alternate_addr.ss_family == family) {
+    *backend = route->alternate_addr;
+    *backend_len = route->alternate_addr_len;
+    return;
+  }
+  *backend = route->backend_addr;
+  *backend_len = route->backend_addr_len;
+}
+
+qsr_status_t qsr_route_table_resolve(qsr_route_table_t *table, bool transparent) {
   if (table == nullptr) {
     return QSR_ERR_INVALID;
   }
-  for (size_t i = 0U; i < QSR_ROUTE_BUCKETS; i++) {
+  for (size_t i = 0U; i < QSR_BACKEND_BUCKETS; i++) {
     table->backend_buckets[i] = SIZE_MAX;
   }
   for (size_t i = 0U; i < table->count; i++) {
@@ -289,10 +303,27 @@ qsr_status_t qsr_route_table_resolve(qsr_route_table_t *table) {
     memcpy(&route->backend_addr, res->ai_addr, res->ai_addrlen);
     route->backend_addr_len = res->ai_addrlen;
     route->backend_resolved = true;
+
+    memset(&route->alternate_addr, 0, sizeof(route->alternate_addr));
+    route->alternate_addr_len = 0U;
+    if (transparent) {
+      const struct addrinfo *other = res->ai_next;
+      while (other != nullptr && other->ai_family == res->ai_family) {
+        other = other->ai_next;
+      }
+      if (other != nullptr && other->ai_addrlen <= sizeof(route->alternate_addr)) {
+        memcpy(&route->alternate_addr, other->ai_addr, other->ai_addrlen);
+        route->alternate_addr_len = other->ai_addrlen;
+      }
+    }
     freeaddrinfo(res);
   }
   for (size_t i = 0U; i < table->count; i++) {
-    const qsr_status_t status = backend_index_put(table, i);
+    const qsr_route_t *route = &table->routes[i];
+    qsr_status_t status = backend_index_put(table, i, &route->backend_addr, route->backend_addr_len);
+    if (status == QSR_OK && route->alternate_addr_len != 0U) {
+      status = backend_index_put(table, i, &route->alternate_addr, route->alternate_addr_len);
+    }
     if (status != QSR_OK) {
       return status;
     }

@@ -218,11 +218,20 @@ Two things must be in place, and QSR provides neither:
 `make test-e2e-transparent` installs these recipes exactly as shown (IPv4,
 IPv6, and a same-host `127.0.0.1` backend for the source rule; IPv4 for the
 nftables rule) in throwaway network namespaces, and checks the backend's view
-and the reply path, plus the same setups without a return path.
+and the reply path, plus the same setups without a return path. It also runs the
+router against a dual-stack hostname, including reloads.
 
 A transparent tuple keeps its family: IPv4 clients (including v4-mapped clients
 on a dual-stack listener) reach IPv4 backends, IPv6 clients IPv6 backends.
-While the mode is active, startup and reload log the excluded family per route. Failures are fail-closed:
+When a backend host resolves to both families, QSR keeps the first address of
+each and picks the one matching the client. Install the return path for both
+families, and make both addresses reach the same backend instance: encoded CIDs
+identify the route, so a client migrating between families arrives at the other
+address. Without encoded CIDs, a connection cannot migrate between families.
+For a host with a single family, startup and reload log the excluded client
+family per route. Resolution uses `AI_ADDRCONFIG`: a router host with addresses
+in only one family gets only that family, also from `/etc/hosts`. If the other
+family comes up after startup, trigger a reload. Failures are fail-closed:
 a flow whose bind fails is dropped and never retried from the router address.
 `SIGUSR1` and shutdown metrics count `transparent_open_failures`,
 `transparent_bind_conflicts` (another socket owns the client tuple) and
@@ -406,7 +415,7 @@ and if it does, bake it in with `make docker-build QSR_CPU_TARGET=native QSR_ENA
 | `make test-e2e-idle` | backend idle timeout handling |
 | `make test-e2e-reverse` | reverse-tuple routing of stale resets |
 | `make test-e2e-reload` | inotify hot reload picks up a new route |
-| `make test-e2e-transparent` | transparent mode in throwaway network namespaces, using the README return-path recipes: real client tuple at the backend and reply delivery for IPv4, IPv6 and same-host backends, and no reply without a return path (needs unprivileged user namespaces, `iproute2` and `nsenter`, and skips otherwise; the nftables case also needs `nft` and the kernel's `nft_socket` module, and skips alone without them) |
+| `make test-e2e-transparent` | transparent mode in throwaway network namespaces, using the README return-path recipes: real client tuple at the backend and reply delivery for IPv4, IPv6 and same-host backends, no reply without a return path, and a dual-stack hostname across resolver order, reloads and non-transparent mode (needs unprivileged user namespaces, `iproute2` and `nsenter`, and skips otherwise; the nftables case also needs `nft` and the kernel's `nft_socket` module, and skips alone without them) |
 | `make test-loadtest` | 10 backends under sustained concurrent handshakes, asserting zero misroutes |
 
 `make test-loadtest` takes `QSR_LOADTEST_DIRECT=1` to bypass the router for a baseline, and `QSR_LOADTEST_PERSISTENT=1` to reuse one HTTP/3 session per worker.
