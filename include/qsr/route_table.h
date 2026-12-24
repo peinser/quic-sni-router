@@ -33,12 +33,18 @@ typedef struct qsr_route {
   bool backend_resolved;
   struct sockaddr_storage backend_addr;
   socklen_t backend_addr_len;
+  /*
+   * First resolved address of the other family. Only set in transparent mode,
+   * where the backend must match the client's family; length 0 means none.
+   */
+  struct sockaddr_storage alternate_addr;
+  socklen_t alternate_addr_len;
 } qsr_route_t;
 
 typedef struct qsr_route_table {
   qsr_route_t routes[QSR_MAX_ROUTES];
   size_t buckets[QSR_ROUTE_BUCKETS];
-  size_t backend_buckets[QSR_ROUTE_BUCKETS];
+  size_t backend_buckets[QSR_BACKEND_BUCKETS];
   /*
    * server_id is 1..255 so a 256-entry direct table is the right shape; an
    * unset slot stores SIZE_MAX. Lookups are O(1) and used on the per-packet
@@ -54,7 +60,22 @@ void qsr_route_table_init(qsr_route_table_t *table);
                                                uint16_t port, uint8_t server_id);
 [[nodiscard]] const qsr_route_t *qsr_route_table_lookup(const qsr_route_table_t *table, const char *sni);
 [[nodiscard]] const qsr_route_t *qsr_route_table_lookup_by_server_id(const qsr_route_table_t *table, uint8_t server_id);
-[[nodiscard]] qsr_status_t qsr_route_table_resolve(qsr_route_table_t *table);
+
+/*
+ * Resolve every route's backend host. The first address the resolver returns
+ * is used for all clients. With `transparent`, the first address of the other
+ * family is kept as well.
+ */
+[[nodiscard]] qsr_status_t qsr_route_table_resolve(qsr_route_table_t *table, bool transparent);
+
+/*
+ * Copy the backend address to use for `client`: the one of the client's family
+ * (IPv4-mapped IPv6 counts as IPv4) when the route has an alternate address,
+ * the resolver's first choice otherwise. The route must be resolved.
+ */
+void qsr_route_select_backend(const qsr_route_t *route, const struct sockaddr_storage *client,
+                              struct sockaddr_storage *backend, socklen_t *backend_len);
+
 [[nodiscard]] qsr_status_t qsr_route_table_set_quic_lb_id(qsr_route_table_t *table, size_t route_index,
                                                          uint8_t config_id, const qsr_quic_lb_server_id_t *id);
 [[nodiscard]] const qsr_route_t *qsr_route_table_lookup_quic_lb(const qsr_route_table_t *table, uint8_t config_id,

@@ -427,7 +427,7 @@ static void test_completed_reload(void) {
   ASSERT_TRUE(initial != nullptr && runtime != nullptr);
   ASSERT_TRUE(qsr_config_load(path, initial) == QSR_OK);
   ASSERT_TRUE(qsr_runtime_init(runtime, initial, path) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
   int editing = open(path, O_WRONLY | O_TRUNC);
   ASSERT_TRUE(editing >= 0);
   qsr_runtime_poll(runtime);
@@ -509,7 +509,7 @@ static void test_kubernetes_symlink_reload(void) {
   ASSERT_TRUE(config != nullptr && runtime != nullptr);
   ASSERT_TRUE(qsr_config_load(paths[0], config) == QSR_OK);
   ASSERT_TRUE(qsr_runtime_init(runtime, config, paths[0]) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
   ASSERT_TRUE(runtime->config.idle_timeout_seconds == 7);
   ASSERT_TRUE(runtime->config.quic_lb.configs[0].active && !runtime->config.quic_lb.configs[1].active);
   ASSERT_TRUE(symlink("version2", paths[4]) == 0 && rename(paths[4], paths[3]) == 0);
@@ -588,7 +588,7 @@ static void test_coalesced_initials(void) {
   ASSERT_TRUE(config != nullptr && pending != nullptr);
   qsr_config_default(config);
   ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "127.0.0.1", 8443, 0) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_resolve(&config->routes) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_resolve(&config->routes, false) == QSR_OK);
   const uint32_t versions[] = {QSR_QUIC_V1, QSR_QUIC_V2};
   for (size_t v = 0; v < 2; v++) {
     uint8_t packet[1200];
@@ -651,7 +651,7 @@ static void test_shared_socket_cross_backend(void) {
     ASSERT_TRUE(qsr_route_table_add(&runtime->config.routes, names[i], "127.0.0.1",
                                     ntohs(((struct sockaddr_in *)&backends[i])->sin_port), 0) == QSR_OK);
   }
-  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
   uint8_t hello[77] = {1,0,0,73,3,3};
   const uint8_t tail[] = {0,0,2,0x13,1,1,0,0,30,0,0,0,26,0,24,0,0,21,
                           'r','v','r','-','a','.','f','l','i','g','h','t','d','e','c','k','.','t','e','s','t'};
@@ -663,6 +663,7 @@ static void test_shared_socket_cross_backend(void) {
     uint8_t packet[1200];
     protect_initial(packet, QSR_QUIC_V1, i, 0, hello, 0, 40);
     protect_initial(packet + 600, QSR_QUIC_V1, i, 1, hello + 40, 40, 37);
+    save_seed(i == 0 ? "initial/connection-a" : "initial/connection-b", packet, sizeof(packet));
     handle_client_packet(&dp, packet, sizeof(packet), &client, sizeof(struct sockaddr_in), i + 1);
     ASSERT_TRUE(recv(backend_fds[i], buffer, sizeof(buffer), 0) == sizeof(packet));
     ASSERT_TRUE(memcmp(buffer, packet, sizeof(packet)) == 0);
@@ -1039,7 +1040,7 @@ static void test_quic_lb_routing(void) {
                                    ntohs(((struct sockaddr_in *)&backend_a)->sin_port), 0) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_add(&runtime->config.routes, "b.test", "127.0.0.1",
                                    ntohs(((struct sockaddr_in *)&backend_b)->sin_port), 0) == QSR_OK);
-  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_resolve(&runtime->config.routes, false) == QSR_OK);
   qsr_cid_codec_t key;
   ASSERT_TRUE(qsr_cid_codec_init_from_hex(&key, "8f95f09245765f80256934e50c66207f") == QSR_OK);
   ASSERT_TRUE(qsr_quic_lb_config_init(&runtime->config.quic_lb, 0, 3, 4, key.key) == QSR_OK);
@@ -1111,6 +1112,81 @@ static socklen_t numeric_address(const char *host, const char *port, struct sock
   const socklen_t len = result->ai_addrlen;
   freeaddrinfo(result);
   return len;
+}
+
+/* SNI and encoded-CID routing must both pick the client's family, and one the transparent bind accepts. */
+static void test_dual_stack_routing(void) {
+  qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
+  qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
+  ASSERT_TRUE(runtime != nullptr && pending != nullptr);
+  qsr_config_t *config = &runtime->config;
+  qsr_config_default(config);
+  ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "dual", 8443, 7) == QSR_OK);
+  qsr_route_t *route = &config->routes.routes[0];
+  route->backend_resolved = true;
+  route->backend_addr_len = numeric_address("fd00::2", "8443", &route->backend_addr);
+  route->alternate_addr_len = numeric_address("127.0.0.2", "8443", &route->alternate_addr);
+
+  uint8_t hello[77] = {1,0,0,73,3,3};
+  const uint8_t tail[] = {0,0,2,0x13,1,1,0,0,30,0,0,0,26,0,24,0,0,21,
+                          'r','v','r','-','a','.','f','l','i','g','h','t','d','e','c','k','.','t','e','s','t'};
+  memcpy(hello + 38, tail, sizeof(tail));
+  uint8_t packet[1200] = {0};
+  protect_initial(packet, QSR_QUIC_V1, 0, 0, hello, 0, 40);
+  protect_initial(packet + 600, QSR_QUIC_V1, 0, 1, hello + 40, 40, 37);
+  qsr_quic_initial_t initial;
+  ASSERT_TRUE(qsr_quic_parse_initial(packet, sizeof(packet), &initial) == QSR_OK);
+
+  ASSERT_TRUE(qsr_cid_codec_init_from_hex(&config->cid_codec, "8f95f09245765f80256934e50c66207f") == QSR_OK);
+  const uint8_t nonce[QSR_CID_NONCE_LEN] = {1, 2, 3, 4, 5, 6, 7};
+  uint8_t encoded[1 + QSR_CID_ENCODED_LEN] = {0x40};
+  ASSERT_TRUE(qsr_cid_codec_encode(&config->cid_codec, 7, nonce, encoded + 1) == QSR_OK);
+  const qsr_quic_lb_server_id_t server_id = {.bytes = {0xed, 0x79, 0x3a}, .len = 3};
+  ASSERT_TRUE(qsr_quic_lb_config_init(&config->quic_lb, 1, 3, 4, nullptr) == QSR_OK);
+  ASSERT_TRUE(qsr_route_table_set_quic_lb_id(&config->routes, 0, 1, &server_id) == QSR_OK);
+  const uint8_t quic_lb[] = {0x40, 0x3f, 0xed, 0x79, 0x3a, 1, 2, 3, 4, 0xbb};
+
+  const struct {
+    const char *client;
+    const struct sockaddr_storage *backend;
+    socklen_t backend_len;
+  } cases[] = {
+      {"198.51.100.19", &route->alternate_addr, route->alternate_addr_len},
+      {"::ffff:198.51.100.19", &route->alternate_addr, route->alternate_addr_len},
+      {"2001:db8::19", &route->backend_addr, route->backend_addr_len},
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    struct sockaddr_storage client = {0};
+    const socklen_t client_len = numeric_address(cases[i].client, "41000", &client);
+    struct sockaddr_storage backend;
+    socklen_t backend_len = 0;
+    qsr_pending_initial_t *entry = nullptr;
+    ASSERT_TRUE(route_initial_datagram(config, pending, packet, sizeof(packet), &initial, &client, client_len, 1,
+                                       &backend, &backend_len, nullptr, &entry, nullptr) == QSR_OK);
+    pending_initial_remove(pending, entry);
+    ASSERT_TRUE(backend_len == cases[i].backend_len && memcmp(&backend, cases[i].backend, backend_len) == 0);
+    struct sockaddr_storage local;
+    socklen_t local_len = 0;
+    ASSERT_TRUE(transparent_client_addr(&client, client_len, backend.ss_family, &local, &local_len) == 0);
+
+    const qsr_session_key_t tuple = qsr_session_tuple_key(&client, client_len);
+    config->quic_lb.enabled = false;
+    const qsr_session_t *session =
+        lookup_encoded_cid(config, &runtime->sessions, encoded, sizeof(encoded), &tuple, 1);
+    ASSERT_TRUE(session != nullptr && session->backend_addr_len == cases[i].backend_len &&
+                memcmp(&session->backend_addr, cases[i].backend, cases[i].backend_len) == 0);
+    /* Forget the tuple so the QUIC-LB result cannot be the codec's. */
+    qsr_session_table_free(&runtime->sessions);
+    ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
+    config->quic_lb.enabled = true;
+    session = lookup_encoded_cid(config, &runtime->sessions, quic_lb, sizeof(quic_lb), &tuple, 1);
+    ASSERT_TRUE(session != nullptr && session->backend_addr_len == cases[i].backend_len &&
+                memcmp(&session->backend_addr, cases[i].backend, cases[i].backend_len) == 0);
+  }
+  qsr_session_table_free(&runtime->sessions);
+  free(pending);
+  free(runtime);
 }
 
 /* Invoked by tests/e2e/transparent/netns.py with
@@ -1190,5 +1266,6 @@ int main(int argc, char **argv) {
   test_descriptor_exhaustion();
   test_ipv6_listener_and_drain();
   test_quic_lb_routing();
+  test_dual_stack_routing();
   return 0;
 }

@@ -22,6 +22,8 @@
 #define QSR_MAX_CLIENT_HELLO_SIZE 8192U
 #define QSR_MAX_ROUTES 1024U
 #define QSR_ROUTE_BUCKETS 2048U
+/* A transparent route can index two backend addresses, one per family. */
+#define QSR_BACKEND_BUCKETS 4096U
 #define QSR_MAX_SESSIONS_DEFAULT 100000U
 #define QSR_MAX_HOSTNAME_LEN 255U
 #define QSR_MAX_ADDR_LEN 255U

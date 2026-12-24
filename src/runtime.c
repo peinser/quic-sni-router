@@ -22,6 +22,7 @@ typedef struct qsr_reload_job {
   pthread_t thread;
   atomic_bool done;
   const char *path;
+  bool transparent; /* running mode; the file's value is restart-only */
   qsr_status_t status;
   qsr_config_t config;
   struct timespec started;
@@ -56,6 +57,36 @@ static void format_backend(const struct sockaddr_storage *addr, socklen_t addr_l
   }
 }
 
+/* Room for two "[ipv6]:port" addresses and the separator. */
+enum : size_t { QSR_ROUTE_BACKENDS_LEN = 2U * (INET6_ADDRSTRLEN + 8U) + 2U };
+
+/* Format a route's backend, followed by its alternate-family address if it has one. */
+static void format_route_backends(const qsr_route_t *route, char *out, size_t out_len) {
+  if (!route->backend_resolved) {
+    (void)snprintf(out, out_len, "?");
+    return;
+  }
+  format_backend(&route->backend_addr, route->backend_addr_len, out, out_len);
+  if (route->alternate_addr_len != 0U) {
+    const size_t len = strlen(out);
+    (void)snprintf(out + len, out_len - len, ", ");
+    format_backend(&route->alternate_addr, route->alternate_addr_len, out + len + 2U, out_len - len - 2U);
+  }
+}
+
+static bool addresses_equal(const struct sockaddr_storage *a, socklen_t a_len, const struct sockaddr_storage *b,
+                            socklen_t b_len) {
+  return a_len == b_len && memcmp(a, b, a_len) == 0;
+}
+
+/* The resolver may return the two families in either order; the client's family selects one, so order is irrelevant. */
+static bool route_backends_equal(const qsr_route_t *a, const qsr_route_t *b) {
+  return (addresses_equal(&a->backend_addr, a->backend_addr_len, &b->backend_addr, b->backend_addr_len) &&
+          addresses_equal(&a->alternate_addr, a->alternate_addr_len, &b->alternate_addr, b->alternate_addr_len)) ||
+         (addresses_equal(&a->backend_addr, a->backend_addr_len, &b->alternate_addr, b->alternate_addr_len) &&
+          addresses_equal(&a->alternate_addr, a->alternate_addr_len, &b->backend_addr, b->backend_addr_len));
+}
+
 /*
  * Find a route in `table` by SNI (already-normalized, since the table stores
  * the lowercased form). Returns nullptr if not present. O(N) — fine for
@@ -75,20 +106,18 @@ void qsr_runtime_log_routes(const char *prefix, const qsr_route_table_t *routes)
     return;
   }
   for (size_t i = 0U; i < routes->count; i++) {
-    char addr[INET6_ADDRSTRLEN + 8] = "?";
-    if (routes->routes[i].backend_resolved) {
-      format_backend(&routes->routes[i].backend_addr, routes->routes[i].backend_addr_len, addr, sizeof(addr));
-    }
+    char addr[QSR_ROUTE_BACKENDS_LEN];
+    format_route_backends(&routes->routes[i], addr, sizeof(addr));
     (void)fprintf(stderr, "%s route %s -> %s\n", prefix, routes->routes[i].sni, addr);
   }
 }
 
 #ifdef __linux__
-/* Transparent tuples keep their family: say which client family each backend excludes. */
+/* Transparent tuples keep their family: say which client family a single-family backend excludes. */
 static void warn_transparent_routes(const qsr_route_table_t *routes, const char *prefix) {
   for (size_t i = 0U; i < routes->count; i++) {
     const qsr_route_t *route = &routes->routes[i];
-    if (route->backend_resolved) {
+    if (route->backend_resolved && route->alternate_addr_len == 0U) {
       (void)fprintf(stderr,
                     "%s transparent route %s: IPv%d backend; IPv%d clients are incompatible "
                     "(including v4-mapped IPv6 clients for IPv6 backends)\n",
@@ -111,7 +140,9 @@ qsr_status_t qsr_runtime_check_transparent(const qsr_config_t *config) {
    * probe IPv6 whenever an IPv6 backend is configured. */
   bool check_ipv6 = false;
   for (size_t i = 0U; i < config->routes.count; i++) {
-    if (config->routes.routes[i].backend_resolved && config->routes.routes[i].backend_addr.ss_family == AF_INET6) {
+    const qsr_route_t *route = &config->routes.routes[i];
+    if (route->backend_resolved &&
+        (route->backend_addr.ss_family == AF_INET6 || route->alternate_addr.ss_family == AF_INET6)) {
       check_ipv6 = true;
     }
   }
@@ -158,19 +189,14 @@ static void log_route_diff(const qsr_route_table_t *old_routes, const qsr_route_
   for (size_t i = 0U; i < new_routes->count; i++) {
     const qsr_route_t *n = &new_routes->routes[i];
     const qsr_route_t *o = find_route_by_sni(old_routes, n->sni);
-    char new_addr[INET6_ADDRSTRLEN + 8] = "?";
-    if (n->backend_resolved) {
-      format_backend(&n->backend_addr, n->backend_addr_len, new_addr, sizeof(new_addr));
-    }
+    char new_addr[QSR_ROUTE_BACKENDS_LEN];
+    format_route_backends(n, new_addr, sizeof(new_addr));
     if (o == nullptr) {
       (void)fprintf(stderr, "reload: + route %s -> %s\n", n->sni, new_addr);
       added++;
-    } else if (n->backend_addr_len != o->backend_addr_len ||
-               memcmp(&n->backend_addr, &o->backend_addr, n->backend_addr_len) != 0) {
-      char old_addr[INET6_ADDRSTRLEN + 8] = "?";
-      if (o->backend_resolved) {
-        format_backend(&o->backend_addr, o->backend_addr_len, old_addr, sizeof(old_addr));
-      }
+    } else if (!route_backends_equal(n, o)) {
+      char old_addr[QSR_ROUTE_BACKENDS_LEN];
+      format_route_backends(o, old_addr, sizeof(old_addr));
       (void)fprintf(stderr, "reload: ~ route %s -> %s (was %s)\n", n->sni, new_addr, old_addr);
       changed++;
     } else {
@@ -181,10 +207,8 @@ static void log_route_diff(const qsr_route_table_t *old_routes, const qsr_route_
   for (size_t i = 0U; i < old_routes->count; i++) {
     const qsr_route_t *o = &old_routes->routes[i];
     if (find_route_by_sni(new_routes, o->sni) == nullptr) {
-      char addr[INET6_ADDRSTRLEN + 8] = "?";
-      if (o->backend_resolved) {
-        format_backend(&o->backend_addr, o->backend_addr_len, addr, sizeof(addr));
-      }
+      char addr[QSR_ROUTE_BACKENDS_LEN];
+      format_route_backends(o, addr, sizeof(addr));
       (void)fprintf(stderr, "reload: - route %s (was %s)\n", o->sni, addr);
       removed++;
     }
@@ -340,7 +364,7 @@ static void *load_candidate(void *userdata) {
   qsr_reload_job_t *job = userdata;
   job->status = qsr_config_load(job->path, &job->config);
   if (job->status == QSR_OK) {
-    job->status = qsr_route_table_resolve(&job->config.routes);
+    job->status = qsr_route_table_resolve(&job->config.routes, job->transparent);
   }
   atomic_store_explicit(&job->done, true, memory_order_release);
   return nullptr;
@@ -464,6 +488,7 @@ void qsr_runtime_poll(qsr_runtime_t *runtime) {
       return;
     }
     next->path = runtime->config_path;
+    next->transparent = runtime->config.transparent;
     atomic_init(&next->done, false);
     (void)clock_gettime(CLOCK_MONOTONIC, &next->started);
     const int error = pthread_create(&next->thread, nullptr, load_candidate, next);

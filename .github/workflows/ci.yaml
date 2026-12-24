@@ -63,6 +63,11 @@ jobs:
       run: cmake --build build
     - name: Test
       run: ctest --test-dir build --output-on-failure
+    - name: Transparent mode e2e
+      run: |
+        # Ubuntu 24.04 restricts the unprivileged user namespaces this test isolates itself in.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        tests/e2e/transparent/run.sh
 
   release-build-test:
     runs-on: ubuntu-24.04

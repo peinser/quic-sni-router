@@ -784,6 +784,7 @@ static void pending_initial_append_packet(qsr_pending_initial_t *entry, const ui
 }
 
 [[nodiscard]] static qsr_status_t route_crypto_stream(const qsr_config_t *config, const qsr_crypto_stream_t *crypto,
+                                                      const struct sockaddr_storage *source,
                                                       struct sockaddr_storage *backend, socklen_t *backend_len,
                                                       qsr_sni_t *sni_out) {
   const size_t contiguous_len = qsr_crypto_stream_contiguous_len(crypto);
@@ -804,8 +805,7 @@ static void pending_initial_append_packet(qsr_pending_initial_t *entry, const ui
   if (!route->backend_resolved) {
     return QSR_ERR_INVALID;
   }
-  memcpy(backend, &route->backend_addr, sizeof(*backend));
-  *backend_len = route->backend_addr_len;
+  qsr_route_select_backend(route, source, backend, backend_len);
   if (sni_out != nullptr) {
     *sni_out = sni;
   }
@@ -885,7 +885,7 @@ route_initial_datagram(const qsr_config_t *config, qsr_pending_initial_table_t *
   if (cid_key != nullptr) {
     *cid_key = entry->cid_key;
   }
-  return route_crypto_stream(config, &entry->crypto, backend, backend_len, sni_out);
+  return route_crypto_stream(config, &entry->crypto, source, backend, backend_len, sni_out);
 }
 
 /*
@@ -1091,7 +1091,10 @@ static void bind_client_tuple(qsr_session_table_t *sessions, const qsr_session_k
   if (route == nullptr || !route->backend_resolved) {
     return nullptr;
   }
-  bind_client_tuple(sessions, tuple_key, &route->backend_addr, route->backend_addr_len, now);
+  struct sockaddr_storage backend;
+  socklen_t backend_len;
+  qsr_route_select_backend(route, &tuple_key->client_addr, &backend, &backend_len);
+  bind_client_tuple(sessions, tuple_key, &backend, backend_len, now);
   return qsr_session_table_get(sessions, tuple_key);
 }
 
@@ -1859,7 +1862,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
   if (status != QSR_OK) {
     return status;
   }
-  status = qsr_route_table_resolve(&runtime.config.routes);
+  status = qsr_route_table_resolve(&runtime.config.routes, runtime.config.transparent);
   if (status != QSR_OK) {
     fprintf(stderr, "failed to resolve configured route backend\n");
     qsr_runtime_free(&runtime);
