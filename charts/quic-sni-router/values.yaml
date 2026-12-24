@@ -40,11 +40,7 @@ config:
     transparent: false
   sessions:
     idleTimeout: 60s         # 1..86400; CLOCK_MONOTONIC-based expiry.
-    # Provision for: expected conn/s × idleTimeout × ~5 (each new connection
-    # creates ~5 table entries: forward + reverse tuple + DCID alias + SCID
-    # alias + DCID+SCID pair). 250000 sustains ~833 conn/s at default
-    # idleTimeout. Under-provisioning breaks active connections mid-flight
-    # when the LRU eviction kicks in. Concurrent client flows are limited to a
+    # A connection takes 2-3 entries. Concurrent client flows are limited to a
     # quarter of this, and to 90% of net.ipv4.ip_local_port_range (see
     # podSecurityContext.sysctls). Raise resources.limits.memory along with it.
     maxSessions: 250000      # 1..2500000; oldest-by-last-seen evicted on full.
@@ -52,6 +48,9 @@ config:
     # 0 disables. With externalTrafficPolicy Cluster the router sees node
     # addresses, so all clients behind a node subnet share this budget.
     maxInitialsPerSource: 2000
+    # The same for all sources together, which protects established connections
+    # during a flood. Half is reserved for recently seen networks. 0 disables.
+    maxInitials: 5000
   metrics:
     # HTTP endpoint inside the pod: /metrics (Prometheus) and /healthz. It is not
     # exposed by the Service. The default liveness and readiness probes use it;

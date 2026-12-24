@@ -26,10 +26,13 @@ typedef struct qsr_metrics {
   /* Client datagrams dropped before a flow was chosen, by reason. */
   uint64_t parse_failures;
   uint64_t unknown_sni;
-  uint64_t rate_limited;
+  uint64_t rate_limited;     /* over sessions.maxInitialsPerSource */
+  uint64_t overload_drops;   /* over sessions.maxInitials */
+  uint64_t pending_evictions; /* parts of a ClientHello, replaced before the rest arrived */
   uint64_t unknown_short;    /* no known connection, and too small to open one */
   uint64_t unknown_non_initial;
   uint64_t draining;
+  uint64_t copies; /* extra copies of packets whose backend is unknown */
   /* Gauges, refreshed when the metrics are read. */
   uint64_t flows;
   uint64_t flow_capacity;

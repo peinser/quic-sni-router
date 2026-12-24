@@ -39,8 +39,8 @@ negotiation.
 WAN-FACING DEPLOYMENT CHECKLIST (see docs/threat-model.md):
 
   - Backends should be on a non-routable / cluster-internal network.
-  - Add upstream BCP 38 / uRPF and a rate limit across sources at the LB. The
-    router only limits each source prefix (config.sessions.maxInitialsPerSource).
+  - Add upstream BCP 38 / uRPF and volumetric filtering at the LB. The router
+    only limits new connections (config.sessions.maxInitials*).
   - service.externalTrafficPolicy=Local preserves the client source IP. The
     chart default, Cluster, shows node addresses to the router instead.
 {{- if .Values.config.listen.transparent }}

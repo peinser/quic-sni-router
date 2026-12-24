@@ -67,37 +67,44 @@ static void test_put_same_backend_replaces_fd(void) {
   qsr_flow_table_free(&table);
 }
 
-/* A second backend for one client tuple gets its own flow and leaves the first alone. */
-static void test_sibling_flows(void) {
+/* One client tuple with a flow per backend. */
+static void test_flows_of_one_client(void) {
   qsr_flow_table_t table;
-  ASSERT_TRUE(qsr_flow_table_init(&table, 4U) == QSR_OK);
+  ASSERT_TRUE(qsr_flow_table_init(&table, 8U) == QSR_OK);
+  table.idle_timeout_seconds = 60;
   const socklen_t len = sizeof(struct sockaddr_in);
   struct sockaddr_storage client = make_v4(0x0100007fU, 50000U);
-  struct sockaddr_storage backends[3];
-  const qsr_flow_t *flows[2];
-  for (uint16_t i = 0U; i < 3U; i++) {
+  struct sockaddr_storage backends[QSR_FLOWS_PER_CLIENT + 1U];
+  qsr_flow_t *flows[QSR_FLOWS_PER_CLIENT + 1U];
+  for (size_t i = 0U; i < QSR_FLOWS_PER_CLIENT; i++) {
     backends[i] = make_v4(0x0200007fU, (uint16_t)(8443U + i));
-  }
-  for (size_t i = 0U; i < 2U; i++) {
     flows[i] = qsr_flow_table_put(&table, &client, len, &backends[i], len, make_fd(), 1);
     ASSERT_TRUE(flows[i] != nullptr);
   }
-  ASSERT_TRUE(table.count == 2U && flows[0] != flows[1]);
-  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[0]);
-  for (size_t i = 0U; i < 2U; i++) {
+  ASSERT_TRUE(table.count == QSR_FLOWS_PER_CLIENT);
+  for (size_t i = 0U; i < QSR_FLOWS_PER_CLIENT; i++) {
     ASSERT_TRUE(qsr_flow_table_get_backend(&table, &client, len, &backends[i], len) == flows[i]);
   }
-  /* No room for a third: the caller has to remove one first, and keeps its fd. */
-  const int third = make_fd();
-  ASSERT_TRUE(qsr_flow_table_put(&table, &client, len, &backends[2], len, third, 1) == nullptr && fd_is_open(third));
-  (void)close(third);
-
-  qsr_flow_table_promote(&table, flows[1]);
-  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[1]);
-  /* Removing the primary leaves the other one reachable, as the primary. */
-  qsr_flow_table_remove(&table, flows[1]);
-  ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == flows[0] && flows[0]->sibling == 0U);
-  qsr_flow_table_remove(&table, flows[0]);
+  /* One more backend replaces the only flow that is not validated, although it is the newest. */
+  for (size_t i = 0U; i < QSR_FLOWS_PER_CLIENT; i++) {
+    flows[i]->validated = i != 2U;
+    flows[i]->last_seen = i == 2U ? 40 : 1;
+  }
+  const size_t extra = QSR_FLOWS_PER_CLIENT;
+  const int replaced_fd = flows[2]->fd;
+  backends[extra] = make_v4(0x0200007fU, 9443U);
+  flows[extra] = qsr_flow_table_put(&table, &client, len, &backends[extra], len, make_fd(), 41);
+  ASSERT_TRUE(flows[extra] != nullptr && table.count == QSR_FLOWS_PER_CLIENT && !fd_is_open(replaced_fd));
+  ASSERT_TRUE(qsr_flow_table_get_backend(&table, &client, len, &backends[2], len) == nullptr);
+  /* Remove from the middle, the end and the start of the chain; the rest stays reachable. */
+  const size_t order[] = {1U, 0U, extra, 3U};
+  for (size_t i = 0U; i < 4U; i++) {
+    qsr_flow_table_remove(&table, flows[order[i]]);
+    for (size_t j = 0U; j < 4U; j++) {
+      ASSERT_TRUE(qsr_flow_table_get_backend(&table, &client, len, &backends[order[j]], len) ==
+                  (j <= i ? nullptr : flows[order[j]]));
+    }
+  }
   ASSERT_TRUE(qsr_flow_table_get(&table, &client, len) == nullptr && table.count == 0U);
 
   qsr_flow_table_free(&table);
@@ -367,7 +374,7 @@ static void test_invalid_arguments_rejected(void) {
 void test_flow_table(void) {
   test_put_get_roundtrip();
   test_put_same_backend_replaces_fd();
-  test_sibling_flows();
+  test_flows_of_one_client();
   test_unvalidated_flows_go_first();
   test_remove_closes_fd_and_unlinks();
   test_full_table_evicts_oldest();

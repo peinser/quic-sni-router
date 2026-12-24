@@ -67,7 +67,7 @@ CID rotation.
 
 The first Initial of a connection carries a random CID chosen by the client,
 which can decode to an assigned server ID by accident. An Initial therefore goes
-by a CID the router has seen a backend issue, then by known session state, then
+by a CID the router has seen a backend issue, or by its connection's original CID, then
 by SNI. The decoded ID is used only when the Initial does not decrypt with keys
 derived from its own destination CID, as happens for later Initials of a
 connection whose state was lost. Long-header extraction

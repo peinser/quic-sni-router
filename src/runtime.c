@@ -354,6 +354,7 @@ static void apply_reload(qsr_runtime_t *runtime, const qsr_config_t *candidate) 
   runtime->config.routes = new_config.routes;
   runtime->config.idle_timeout_seconds = new_config.idle_timeout_seconds;
   runtime->flows.idle_timeout_seconds = (time_t)new_config.idle_timeout_seconds;
+  runtime->config.max_initials = new_config.max_initials;
   runtime->config.max_initials_per_source = new_config.max_initials_per_source;
   runtime->config.quic_lb = new_config.quic_lb;
   runtime->config.log_connections = new_config.log_connections;
@@ -372,9 +373,9 @@ static void *load_candidate(void *userdata) {
 #endif /* __linux__ */
 
 /*
- * Each QUIC connection creates roughly four session-table entries (forward
- * tuple, DCID alias, server-SCID alias, DCID+SCID pair) but exactly one flow,
- * so the flow table is sized at a quarter of maxSessions. The floor keeps
+ * A QUIC connection has two or three session-table entries (the client tuple and
+ * the CIDs its backend chose), one more for each address it moved from, and one
+ * flow, so the flow table is sized at a quarter of maxSessions. The floor keeps
  * small dev configs usable.
  */
 enum : size_t { QSR_FLOWS_PER_SESSION_DIVISOR = 4U };

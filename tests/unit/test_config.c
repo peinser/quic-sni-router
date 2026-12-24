@@ -236,6 +236,9 @@ static void test_limits_and_metrics(void) {
   load_and_unlink("sessions: {maxInitialsPerSource: 0}\nmetrics: {listen: ':9090'}\n", &config, QSR_OK);
   ASSERT_TRUE(config.max_initials_per_source == 0U && strcmp(config.metrics_listen, ":9090") == 0);
   load_and_unlink("sessions: {maxInitialsPerSource: -1}\n", &config, QSR_ERR_INVALID);
+  ASSERT_TRUE(config.max_initials == QSR_MAX_INITIALS_DEFAULT);
+  load_and_unlink("sessions: {maxInitials: 500}\n", &config, QSR_OK);
+  ASSERT_TRUE(config.max_initials == 500U);
   load_and_unlink("metrics: {port: 9090}\n", &config, QSR_ERR_INVALID);
 }
 

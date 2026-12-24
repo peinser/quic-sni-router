@@ -299,6 +299,7 @@ Highlights:
 | `config.routes` | `{}` | Map of SNI to `{host, port}`. Empty is valid but causes every Initial to be dropped. |
 | `config.sessions.maxSessions` | `250000` | Session table size; flow capacity is a quarter of it. Lower it together with `resources.limits.memory`. |
 | `config.sessions.maxInitialsPerSource` | `2000` | New-connection packets per second per IPv4 /24 or IPv6 /64; `0` disables. With `externalTrafficPolicy: Cluster` clients share node addresses and therefore budgets: raise it for busy sites. |
+| `config.sessions.maxInitials` | `5000` | New-connection packets per second from all sources together; `0` disables. Protects established connections during a flood. |
 | `config.metrics.listen` | `":9090"` | HTTP `/metrics` and `/healthz` on the pod, not on the Service. Empty disables it and the default probes. |
 | `existingSecret` | `""` | Existing Secret containing complete `router.yaml`; overrides ConfigMap settings. Required for confidential CID configuration. |
 | `config.listen.fwmark` | `0` | Linux socket mark on all QSR UDP sockets; nonzero requires a capability and matching policy rules. Restart required. |
@@ -320,7 +321,7 @@ Kubelet has no UDP probe, so the liveness and readiness probes request `/healthz
 See [SECURITY.md](../../SECURITY.md) and [docs/threat-model.md](../../docs/threat-model.md). Quick checklist before WAN exposure:
 
 - Backends on a non-routable / cluster-internal network (the chart `Service` is `ClusterIP`-friendly out of the box for backends).
-- Upstream BCP 38 / uRPF, and a rate limit across sources at the LB; the router's own limit is per source prefix. With `config.listen.transparent`, backends see client addresses directly, so drop internal and bogon sources before they reach the router.
+- Upstream BCP 38 / uRPF, and volumetric filtering at the LB; the router's own limits only protect its CPU and tables. With `config.listen.transparent`, backends see client addresses directly, so drop internal and bogon sources before they reach the router.
 - Consider `service.externalTrafficPolicy: Local` if you need real client IPs and accept that LB traffic to nodes without a router pod is dropped.
 - Set `networkPolicy.enabled: true` with namespace-restricted ingress.
 - `serviceAccount.automount: false` (chart default) — the router needs no Kubernetes API access. With `serviceAccount.create: false` (chart default) the pod uses the namespace's `default` ServiceAccount; combined with `automount: false` no API token is mounted regardless.

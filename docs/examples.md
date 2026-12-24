@@ -48,13 +48,9 @@ Routes are normalized to lowercase ASCII DNS names at load time and indexed in a
 
 ## Session Lookup Design
 
-Sessions use bounded open addressing and reject invalid key lengths before hashing or comparing memory. The dataplane creates multiple aliases for a routed flow:
+Sessions use bounded open addressing and reject invalid key lengths before hashing or comparing memory. Once a client has answered its backend, two or three entries point to that backend: the client tuple, and the connection IDs the backend chose.
 
-- client tuple to backend tuple
-- observed Initial CIDs to backend tuple
-- backend tuple to client tuple
-
-The tuple alias is the fast path. If a client sends a later packet from a different NAT tuple with a learned CID, the router adds a new tuple alias and updates the backend reverse alias to the new client tuple.
+An established client is found through the flow table, not the session table. If it reappears from a different NAT tuple with a known CID, the router opens a new flow for that tuple.
 
 Short-header rebinding is best-effort because QUIC does not encode Destination Connection ID length in the short header. The router tries learned CID aliases from longest to shortest and then pins the new tuple if there is a match.
 
@@ -88,7 +84,7 @@ What happens on reload:
 | `listen.udp` | Logged + ignored. Requires process restart. |
 | `listen.fwmark` | Logged + ignored. Requires process restart; retained for new upstream sockets too. |
 | `listen.transparent` | Logged + ignored. Requires process restart. |
-| `sessions.maxInitialsPerSource` | Updated immediately. |
+| `sessions.maxInitials`, `sessions.maxInitialsPerSource` | Updated immediately. |
 | `sessions.maxSessions` | Logged + ignored. Requires process restart. |
 | `metrics.listen` | Logged + ignored. Requires process restart. |
 

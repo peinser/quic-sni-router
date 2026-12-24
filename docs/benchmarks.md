@@ -71,6 +71,32 @@ The ranges mostly overlap; the single-flow case may be a few percent slower. The
 round trip through the router is dominated by process wake-ups in the VM, not by
 router CPU time. Loopback has no NIC, so do not read these as line-rate figures.
 
+Adding several flows per client and the limit for all sources did not change
+these figures: 1.05 M, 0.65 M and 0.61 M packets/s at 1, 100 and 1000 flows,
+against 1.08 M, 0.66 M and 0.60 M before, measured in one run each.
+
+## Flood measurement
+
+A router on loopback, pinned to one core of the same VM, receives one valid
+Initial over and over from random addresses in 45,000 /24 networks, while 20
+established connections send pings, move to a new address, and new clients
+connect without retrying. "Before" is the version with only the per-source limit.
+Both ran back to back while the laptop was throttled to about half its speed.
+
+| | 50,000/s before | 50,000/s after | 200,000/s before | 200,000/s after |
+| --- | ---: | ---: | ---: | ---: |
+| Established pings answered | 30 of 40 | all 7,320 | 4 of 20 | all 8,260 |
+| Ping p50 | 47.5 ms | 0.32 ms | 51.8 ms | 0.30 ms |
+| NAT rebinds recovered | 18 of 20 | 20 of 20 | 18 of 20 | 20 of 20 |
+| New clients, familiar network | 15 of 60 | 60 of 60 | 5 of 60 | 60 of 60 |
+| New clients, other networks | 9 of 60 | 23 of 60 | 2 of 60 | 0 of 60 |
+| Flows evicted | 155,839 | 0 | 147,555 | 0 |
+| Router CPU | 96% | 56% | 98% | 83% |
+
+With 50,000 incomplete ClientHellos per second instead, and clients whose
+ClientHello arrives in two datagrams 0.6 s apart with the SNI in the last one,
+new connections from a familiar network went from 0 of 60 to 58 of 60.
+
 ## Docker loadtest results
 
 The Docker loadtest is a correctness-under-load harness, not a production benchmark. It is still useful for relative comparisons because it can run the same aioquic client and mock backends either through the router or directly.

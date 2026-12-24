@@ -20,6 +20,7 @@
  *   sessions:
  *     idleTimeout: 60s   # optional "s" suffix
  *     maxSessions: 250000
+ *     maxInitials: 5000 # per second, over all sources; 0 disables
  *     maxInitialsPerSource: 2000 # per second, per IPv4 /24 or IPv6 /64; 0 disables
  *   metrics:
  *     listen: ":9090"    # Linux HTTP endpoint; optional, restart required
@@ -43,6 +44,7 @@ void qsr_config_default(qsr_config_t *config) {
   memcpy(config->listen_udp, default_listen, sizeof(default_listen));
   config->idle_timeout_seconds = 60U;
   config->max_sessions = QSR_MAX_SESSIONS_DEFAULT;
+  config->max_initials = QSR_MAX_INITIALS_DEFAULT;
   config->max_initials_per_source = QSR_MAX_INITIALS_PER_SOURCE_DEFAULT;
   qsr_route_table_init(&config->routes);
 }
@@ -205,6 +207,8 @@ void qsr_config_default(qsr_config_t *config) {
       status = parse_u32(value, 1U, 86400U, &config->idle_timeout_seconds);
     } else if (strcmp(key, "maxSessions") == 0) {
       status = parse_size(value, 1U, (size_t)QSR_MAX_SESSIONS_DEFAULT * 10U, &config->max_sessions);
+    } else if (strcmp(key, "maxInitials") == 0) {
+      status = parse_size(value, 0U, UINT32_MAX, &config->max_initials);
     } else if (strcmp(key, "maxInitialsPerSource") == 0) {
       status = parse_size(value, 0U, UINT32_MAX, &config->max_initials_per_source);
     } else {

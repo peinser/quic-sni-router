@@ -11,20 +11,25 @@ All notable changes to this project are documented in this file. The format foll
 - The default `sessions.maxSessions` rises from 100000 to 250000, and memory use with it: about 50 MiB idle, about 240 MiB in a test with 58,000 flows.
 - Outside transparent mode, flow capacity is limited to 90% of `net.ipv4.ip_local_port_range`. Widen the range to use a larger `maxSessions`.
 - A flow expires after 10 seconds without client packets, instead of `idleTimeout`, until the client has used a connection ID chosen by its backend.
-- A new backend on a client tuple no longer replaces the existing flow at once; both flows run side by side.
+- `sessions.maxInitials` limits new-connection packets from all sources together to 5000 per second. Half of that is reserved for networks where a client completed a handshake in the last 24 hours, so right after an upgrade or restart new connections are limited to 2500 packets per second. Raise it on faster hardware, or set `0` to disable the limit.
+- A new backend on a client tuple no longer replaces the existing flow. Up to four flows run side by side, and a packet with an unknown connection ID is copied to each of them.
 - With `quicLb`, a fresh Initial is routed by SNI even if its random connection ID decodes to an assigned server ID.
 - The `SIGUSR1` counter line has new keys. `draining` is now `drain_drops`.
 - Helm: the metrics port (9090/TCP) is on by default, with liveness and readiness probes on `/healthz` and a matching NetworkPolicy rule. Pods set the safe sysctl `net.ipv4.ip_local_port_range`, and the memory request and limit rise to 128Mi and 512Mi. Values containing `config.cidEncoding` or a route `serverId` are rejected.
 
 ### Flow protection and capacity
 
-- A single Initial with a spoofed source address can no longer redirect the connection that uses that address. See "Several backends on one client UDP tuple" in the README for the remaining limits.
-- Two QUIC connections from one client socket can now use two different backends.
+- An Initial with a spoofed source address can no longer redirect the connection that uses that address, whatever connection IDs the backends use.
+- QUIC connections from one client socket can use up to four backends, also after they switch connection IDs. Clients that do so right after the handshake used to lose all but one connection.
+- After a NAT rebind of such a socket, each connection finds its own backend again.
+- During a flood from many networks, established connections, NAT rebinding, and new connections from recently seen networks keep working. See `docs/benchmarks.md` for a measurement.
+- Clients get session-table entries only after they answered their backend, so spoofed packets no longer push out the entries needed for NAT rebinding. A connection takes two or three entries instead of four to five.
+- The table for ClientHellos that span several datagrams holds 8192 datagrams instead of 64 ClientHellos.
 - Under table pressure, flows closest to their own expiry are evicted first, so unvalidated flows go before established ones.
 
 ### Metrics
 
-- Added `metrics.listen` (Linux): Prometheus counters on `/metrics` and a health check on `/healthz`. Dropped packets are counted by reason.
+- Added `metrics.listen` (Linux): Prometheus counters on `/metrics` and a health check on `/healthz`. Dropped packets are counted by reason, and copies of packets by `qsr_copies_total`.
 
 ### Benchmarks and fuzzing
 

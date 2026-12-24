@@ -33,9 +33,12 @@ static const struct {
     {"parse_failures", offsetof(qsr_metrics_t, parse_failures), false},
     {"unknown_sni", offsetof(qsr_metrics_t, unknown_sni), false},
     {"rate_limited", offsetof(qsr_metrics_t, rate_limited), false},
+    {"overload_drops", offsetof(qsr_metrics_t, overload_drops), false},
+    {"pending_evictions", offsetof(qsr_metrics_t, pending_evictions), false},
     {"unknown_short", offsetof(qsr_metrics_t, unknown_short), false},
     {"unknown_non_initial", offsetof(qsr_metrics_t, unknown_non_initial), false},
     {"drain_drops", offsetof(qsr_metrics_t, draining), false},
+    {"copies", offsetof(qsr_metrics_t, copies), false},
     {"gso_batches", offsetof(qsr_metrics_t, gso_batches), false},
     {"log_drops", offsetof(qsr_metrics_t, log_drops), false},
 };

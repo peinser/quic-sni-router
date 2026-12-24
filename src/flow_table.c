@@ -6,7 +6,8 @@
 #include <string.h>
 #include <unistd.h>
 
-enum : size_t { QSR_FLOW_EVICT_SCAN_BUDGET = 4096U };
+/* A sample is enough to find an old flow, and each slot costs a cache miss. */
+enum : size_t { QSR_FLOW_EVICT_SCAN_BUDGET = 512U };
 
 static bool client_valid(const struct sockaddr_storage *client, socklen_t client_len) {
   if (client == nullptr || client_len == 0U || client_len > sizeof(*client)) {
@@ -113,20 +114,15 @@ qsr_flow_t *qsr_flow_table_get_backend(const qsr_flow_table_t *table, const stru
                                        socklen_t client_len, const struct sockaddr_storage *backend,
                                        socklen_t backend_len) {
   qsr_flow_t *flow = qsr_flow_table_get(table, client, client_len);
-  for (int i = 0; i < 2 && flow != nullptr; i++) {
-    if (flow->backend_addr_len == backend_len && memcmp(&flow->backend_addr, backend, backend_len) == 0) {
-      return flow;
-    }
-    flow = flow->sibling == 0U ? nullptr : &table->flows[flow->sibling - 1U];
+  while (flow != nullptr &&
+         (flow->backend_addr_len != backend_len || memcmp(&flow->backend_addr, backend, backend_len) != 0)) {
+    flow = qsr_flow_table_next(table, flow);
   }
-  return nullptr;
+  return flow;
 }
 
-void qsr_flow_table_promote(qsr_flow_table_t *table, const qsr_flow_t *flow) {
-  const size_t pos = index_find(table, &flow->client_addr, flow->client_addr_len);
-  if (pos != SIZE_MAX && table->index[pos] != 0U) {
-    table->index[pos] = qsr_flow_table_slot_of(table, flow) + 1U;
-  }
+qsr_flow_t *qsr_flow_table_next(const qsr_flow_table_t *table, const qsr_flow_t *flow) {
+  return flow->next == 0U ? nullptr : &table->flows[flow->next - 1U];
 }
 
 /*
@@ -153,10 +149,14 @@ static void remove_slot(qsr_flow_table_t *table, size_t slot, qsr_flow_close_rea
   }
   const size_t pos = index_find(table, &flow->client_addr, flow->client_addr_len);
   if (pos != SIZE_MAX && table->index[pos] != 0U) {
-    if (flow->sibling != 0U) {
-      /* The tuple keeps its other flow, which takes over if this was the primary. */
-      table->flows[flow->sibling - 1U].sibling = 0U;
-      table->index[pos] = flow->sibling;
+    if (table->index[pos] != slot + 1U) {
+      qsr_flow_t *previous = &table->flows[table->index[pos] - 1U];
+      while (previous->next != slot + 1U) {
+        previous = &table->flows[previous->next - 1U];
+      }
+      previous->next = flow->next;
+    } else if (flow->next != 0U) {
+      table->index[pos] = flow->next;
     } else {
       index_delete_at(table, pos);
     }
@@ -236,16 +236,23 @@ qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_st
     flow->last_seen = now;
     return flow;
   }
-  if (table->free_count == 0U && qsr_flow_table_evict_oldest(table) == 0U) {
+  size_t client_flows = 0U;
+  const qsr_flow_t *victim = nullptr;
+  for (const qsr_flow_t *other = qsr_flow_table_get(table, client, client_len); other != nullptr;
+       other = qsr_flow_table_next(table, other)) {
+    client_flows++;
+    if (victim == nullptr || flow_deadline(table, other) < flow_deadline(table, victim)) {
+      victim = other;
+    }
+  }
+  if (client_flows >= QSR_FLOWS_PER_CLIENT) {
+    remove_slot(table, qsr_flow_table_slot_of(table, victim), QSR_FLOW_CLOSE_EVICTED);
+  } else if (table->free_count == 0U && qsr_flow_table_evict_oldest(table) == 0U) {
     return nullptr;
   }
-  /* Only now: eviction reshuffles the index, and may have removed this tuple's other flow. */
+  /* Only now: eviction reshuffles the index, and may have removed a flow of this tuple. */
   const size_t pos = index_find(table, client, client_len);
   if (pos == SIZE_MAX) {
-    return nullptr;
-  }
-  const size_t primary = table->index[pos];
-  if (primary != 0U && table->flows[primary - 1U].sibling != 0U) {
     return nullptr;
   }
   const size_t slot = table->free_slots[--table->free_count];
@@ -259,12 +266,8 @@ qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_st
   memcpy(&flow->backend_addr, backend, sizeof(*backend));
   flow->backend_addr_len = backend_len;
   flow->last_seen = now;
-  if (primary == 0U) {
-    table->index[pos] = slot + 1U;
-  } else {
-    flow->sibling = primary;
-    table->flows[primary - 1U].sibling = slot + 1U;
-  }
+  flow->next = table->index[pos];
+  table->index[pos] = slot + 1U;
   table->count++;
   return flow;
 }

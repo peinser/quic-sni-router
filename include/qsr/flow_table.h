@@ -7,11 +7,10 @@
  * connections to the same backend, including clients that use zero-length or
  * rotated connection IDs (which carry no routable bits the router can see).
  *
- * A client tuple normally has one flow. It can have two, toward different
- * backends: the primary, which the tuple index points at, and its sibling. A
- * source address is not proof of anything, so a new flow never displaces an
- * existing one: it starts as the sibling, and becomes the primary only through
- * qsr_flow_table_promote or because the old primary went away.
+ * A client tuple normally has one flow. A client that reaches several backends
+ * from one socket has one flow per backend, up to QSR_FLOWS_PER_CLIENT, chained
+ * through `next`. A source address is not proof of anything, so a new flow never
+ * displaces an existing one unless the client is at that limit.
  *
  * Slot stability: a live flow never moves between slots, so a slot index can
  * be carried as epoll user data for the lifetime of the flow's fd. Lookups go
@@ -37,13 +36,25 @@
  */
 enum : time_t { QSR_FLOW_UNVALIDATED_IDLE_SECONDS = 10 };
 
+/*
+ * Backends one client tuple can use at a time. This also bounds the copies made
+ * of a packet whose backend is unknown (see forward_to_all in udp.c).
+ */
+enum : size_t { QSR_FLOWS_PER_CLIENT = 4U };
+
+typedef struct qsr_cid {
+  uint8_t len;
+  uint8_t bytes[QSR_MAX_QUIC_CID_LEN];
+} qsr_cid_t;
+
 typedef struct qsr_flow {
   bool used;
   bool validated;         /* the client answered something the backend sent */
   bool replied;           /* the backend sent something */
-  bool server_scid_known; /* server_scid holds the backend's latest long-header SCID, which may be empty */
+  bool moved;             /* opened for a connection that already existed, not by a ClientHello */
+  uint8_t server_cid_count; /* used entries of server_cids */
   int fd; /* connected UDP socket toward the backend; -1 when unused */
-  size_t sibling; /* slot + 1 of this client tuple's other flow; 0 = none */
+  size_t next; /* slot + 1 of this client tuple's next flow; 0 = none */
   struct sockaddr_storage client_addr;
   socklen_t client_addr_len;
   struct sockaddr_storage local_addr; /* listener destination used by this client */
@@ -59,13 +70,19 @@ typedef struct qsr_flow {
    */
   uint64_t id;
   /*
+   * CIDs the backend chose, from its long headers: the first and the latest one.
+   * For a moved flow the first is the CID that identified the connection.
+   * Keeping the first means that a second connection attempt on this flow, which
+   * may be spoofed, cannot hide the CID that the real client will answer with.
+   */
+  qsr_cid_t server_cids[2];
+  qsr_cid_t client_dcid; /* DCID the client invented for its latest ClientHello; empty when unknown */
+  /*
    * Connection-log metadata, written once at flow creation and only read when
    * a flow opens or closes. Kept at the end of the struct so the hot path
    * (fd, addresses, last_seen) stays in the leading cache lines.
    */
   time_t opened_at;
-  uint8_t server_scid_len;
-  uint8_t server_scid[QSR_MAX_QUIC_CID_LEN];
   uint8_t scid_len;                    /* client's Initial SCID; 0 when unknown */
   uint8_t scid[QSR_MAX_QUIC_CID_LEN];
   char sni[QSR_MAX_HOSTNAME_LEN + 1U]; /* routed SNI; empty when unknown */
@@ -106,11 +123,13 @@ typedef struct qsr_flow_table {
 [[nodiscard]] qsr_status_t qsr_flow_table_init(qsr_flow_table_t *table, size_t capacity);
 void qsr_flow_table_free(qsr_flow_table_t *table);
 
-/* The primary flow of a client tuple. */
+/* The first flow of a client tuple; follow qsr_flow_table_next for the others. */
 [[nodiscard]] qsr_flow_t *qsr_flow_table_get(const qsr_flow_table_t *table, const struct sockaddr_storage *client,
                                              socklen_t client_len);
 
-/* The flow of a client tuple toward one backend, primary or not. */
+[[nodiscard]] qsr_flow_t *qsr_flow_table_next(const qsr_flow_table_t *table, const qsr_flow_t *flow);
+
+/* The flow of a client tuple toward one backend. */
 [[nodiscard]] qsr_flow_t *qsr_flow_table_get_backend(const qsr_flow_table_t *table,
                                                      const struct sockaddr_storage *client, socklen_t client_len,
                                                      const struct sockaddr_storage *backend, socklen_t backend_len);
@@ -118,18 +137,14 @@ void qsr_flow_table_free(qsr_flow_table_t *table);
 /*
  * Insert a flow for `client` toward `backend` owning `fd`. A flow with the same
  * client and backend is updated in place (its previous fd is closed when
- * different). If the client only has a flow toward another backend, the new
- * flow becomes that flow's sibling. When the table is full, the flow closest to
- * its idle timeout is evicted to make room. Returns the stored flow, or nullptr
- * on invalid arguments or if the client already has two other flows; on nullptr
- * the caller keeps ownership of `fd`.
+ * different). When the client is at QSR_FLOWS_PER_CLIENT, or the table is full,
+ * the flow closest to its idle timeout is evicted to make room. Returns the
+ * stored flow, or nullptr on invalid arguments; the caller then keeps ownership
+ * of `fd`.
  */
 [[nodiscard]] qsr_flow_t *qsr_flow_table_put(qsr_flow_table_t *table, const struct sockaddr_storage *client,
                                              socklen_t client_len, const struct sockaddr_storage *backend,
                                              socklen_t backend_len, int fd, time_t now);
-
-/* Make `flow` the primary flow of its client tuple. */
-void qsr_flow_table_promote(qsr_flow_table_t *table, const qsr_flow_t *flow);
 
 /* Remove one flow and close its fd. `flow` must point into the table. */
 void qsr_flow_table_remove(qsr_flow_table_t *table, const qsr_flow_t *flow);

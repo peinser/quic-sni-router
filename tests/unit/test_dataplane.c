@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 
 static const char *seed_directory;
+static qsr_source_bucket_t test_buckets[QSR_SOURCE_BUCKETS];
 
 static void save_seed(const char *name, const uint8_t *data, size_t len) {
   if (seed_directory == nullptr) {
@@ -24,6 +25,16 @@ static struct sockaddr_storage loopback(unsigned port) {
   v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   v4->sin_port = htons((uint16_t)port);
   return addr;
+}
+
+static socklen_t numeric_address(const char *host, const char *port, struct sockaddr_storage *addr) {
+  const struct addrinfo hints = {.ai_socktype = SOCK_DGRAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV};
+  struct addrinfo *result = nullptr;
+  ASSERT_TRUE(getaddrinfo(host, port, &hints, &result) == 0);
+  memcpy(addr, result->ai_addr, result->ai_addrlen);
+  const socklen_t len = result->ai_addrlen;
+  freeaddrinfo(result);
+  return len;
 }
 
 static int bound_socket(struct sockaddr_storage *addr) {
@@ -583,9 +594,11 @@ static void test_coalesced_initials(void) {
                           'r','v','r','-','a','.','f','l','i','g','h','t','d','e','c','k','.','t','e','s','t'};
   memcpy(hello + 38, tail, sizeof(tail));
   save_seed("tls/hello", hello, sizeof(hello));
-  qsr_config_t *config = malloc(sizeof(*config));
-  qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
-  ASSERT_TRUE(config != nullptr && pending != nullptr);
+  qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
+  qsr_pending_table_t *pending = calloc(1, sizeof(*pending));
+  ASSERT_TRUE(runtime != nullptr && pending != nullptr);
+  qsr_dataplane_t dp = {.runtime = runtime, .pending = pending};
+  qsr_config_t *config = &runtime->config;
   qsr_config_default(config);
   ASSERT_TRUE(qsr_route_table_add(&config->routes, "rvr-a.flightdeck.test", "127.0.0.1", 8443) == QSR_OK);
   ASSERT_TRUE(qsr_route_table_resolve(&config->routes, false) == QSR_OK);
@@ -600,17 +613,11 @@ static void test_coalesced_initials(void) {
     qsr_quic_initial_t initial;
     ASSERT_TRUE(qsr_quic_parse_initial(packet, sizeof(packet), &initial) == QSR_OK);
     struct sockaddr_storage source = loopback(40000);
-    struct sockaddr_storage backend;
-    socklen_t backend_len = 0;
-    qsr_pending_initial_t *entry = nullptr;
-    qsr_sni_t sni;
-    ASSERT_TRUE(route_initial_datagram(config, pending, packet, sizeof(packet), &initial, &source,
-                                       sizeof(struct sockaddr_in), 1, &backend, &backend_len, nullptr, &entry,
-                                       &sni) == QSR_OK);
-    ASSERT_TRUE(strcmp(sni.name, "rvr-a.flightdeck.test") == 0);
-    ASSERT_TRUE(entry != nullptr && entry->packet_count == 1 && entry->packet_lens[0] == sizeof(packet));
-    ASSERT_TRUE(memcmp(entry->packets[0], packet, sizeof(packet)) == 0);
-    pending_initial_remove(pending, entry);
+    const socklen_t source_len = sizeof(struct sockaddr_in);
+    qsr_client_hello_t result;
+    ASSERT_TRUE(route_initial_datagram(&dp, packet, sizeof(packet), &initial, &source, source_len, 1, &result) ==
+                QSR_OK);
+    ASSERT_TRUE(strcmp(result.sni.name, "rvr-a.flightdeck.test") == 0 && result.earlier_count == 0U);
     uint8_t interleaved[1244];
     memcpy(interleaved, packet, 600);
     memcpy(interleaved + 600, packet, 23);
@@ -618,27 +625,68 @@ static void test_coalesced_initials(void) {
     interleaved[623] = 20;
     memset(interleaved + 624, 0, 20);
     memcpy(interleaved + 644, packet + 600, 600);
-    ASSERT_TRUE(route_initial_datagram(config, pending, interleaved, sizeof(interleaved), &initial, &source,
-                                       sizeof(struct sockaddr_in), 1, &backend, &backend_len, nullptr, &entry,
-                                       &sni) == QSR_OK);
-    ASSERT_TRUE(strcmp(sni.name, "rvr-a.flightdeck.test") == 0 && entry->packet_count == 1);
-    ASSERT_TRUE(entry->packet_lens[0] == sizeof(interleaved));
-    ASSERT_TRUE(memcmp(entry->packets[0], interleaved, sizeof(interleaved)) == 0);
-    pending_initial_remove(pending, entry);
+    ASSERT_TRUE(route_initial_datagram(&dp, interleaved, sizeof(interleaved), &initial, &source, source_len, 1,
+                                       &result) == QSR_OK);
+    ASSERT_TRUE(strcmp(result.sni.name, "rvr-a.flightdeck.test") == 0);
+    ASSERT_TRUE(pending->last_sequence == 0U); /* A complete ClientHello is never stored. */
+
+    /* The same ClientHello in two datagrams, in either order, while many others are waiting too. */
+    uint8_t halves[2][1200];
+    for (uint8_t i = 0; i < 2; i++) {
+      const uint8_t offset = i == 0 ? 0 : 40;
+      const uint8_t len = i == 0 ? 40 : 37;
+      protect_initial(halves[i], versions[v], 8, (uint8_t)(2 * i), hello + offset, offset, len);
+      protect_initial(halves[i] + 600, versions[v], 8, (uint8_t)(2 * i + 1), hello + offset, offset, len);
+    }
+    for (size_t order = 0; order < 2; order++) {
+      const uint8_t *early = halves[order];
+      const uint8_t *late = halves[1 - order];
+      ASSERT_TRUE(route_initial_datagram(&dp, early, 1200, &initial, &source, source_len, 10, &result) ==
+                  QSR_ERR_TRUNCATED);
+      for (unsigned port = 1; port <= 1000; port++) {
+        const struct sockaddr_storage other = loopback(port);
+        ASSERT_TRUE(route_initial_datagram(&dp, early, 1200, &initial, &other, source_len, 10, &result) ==
+                    QSR_ERR_TRUNCATED);
+      }
+      ASSERT_TRUE(route_initial_datagram(&dp, late, 1200, &initial, &source, source_len, 14, &result) == QSR_OK);
+      ASSERT_TRUE(strcmp(result.sni.name, "rvr-a.flightdeck.test") == 0 && result.earlier_count == 1U);
+      ASSERT_TRUE(result.earlier[0]->packet_len == 1200 && memcmp(result.earlier[0]->packet, early, 1200) == 0);
+      /* Too late: the first half is gone. */
+      ASSERT_TRUE(route_initial_datagram(&dp, late, 1200, &initial, &source, source_len, 15, &result) ==
+                  QSR_ERR_TRUNCATED);
+      /* A datagram that has the SNI by itself still brings along the part that waited. */
+      ASSERT_TRUE(route_initial_datagram(&dp, packet, 1200, &initial, &source, source_len, 16, &result) == QSR_OK);
+      ASSERT_TRUE(result.earlier_count == 1U && memcmp(result.earlier[0]->packet, late, 1200) == 0);
+      memset(pending, 0, sizeof(*pending));
+    }
   }
-  free(config);
+
+  /* A full set gives up its oldest datagram, and only an unexpired one counts as an eviction. */
+  for (size_t i = 0; i <= QSR_PENDING_SET_SIZE; i++) {
+    const uint8_t content = (uint8_t)i;
+    ASSERT_TRUE(pending_store(pending, 7, &content, 1, &content, 1, 20) == (i == QSR_PENDING_SET_SIZE));
+  }
+  qsr_pending_datagram_t *found[QSR_PENDING_SET_SIZE];
+  ASSERT_TRUE(pending_find(pending, 7, 20, found) == QSR_PENDING_SET_SIZE);
+  for (size_t i = 0; i < QSR_PENDING_SET_SIZE; i++) {
+    ASSERT_TRUE(found[i]->packet[0] == i + 1U);
+  }
+  ASSERT_TRUE(pending_find(pending, 7 + QSR_PENDING_SETS, 20, found) == 0U);
+  const uint8_t byte = 0;
+  ASSERT_TRUE(!pending_store(pending, 7, &byte, 1, &byte, 1, 25));
+  free(runtime);
   free(pending);
 }
 
 static void test_shared_socket_cross_backend(void) {
   qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
-  qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
+  qsr_pending_table_t *pending = calloc(1, sizeof(*pending));
   ASSERT_TRUE(runtime != nullptr && pending != nullptr);
   qsr_config_default(&runtime->config);
-  ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 4) == QSR_OK);
+  ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 8) == QSR_OK);
   ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 64) == QSR_OK);
   runtime->config.max_initials_per_source = 0;
-  qsr_dataplane_t dp = {.runtime = runtime, .pending_initials = pending,
+  qsr_dataplane_t dp = {.runtime = runtime, .pending = pending, .source_buckets = test_buckets,
                         .epoll_fd = epoll_create1(EPOLL_CLOEXEC)};
   ASSERT_TRUE(dp.epoll_fd >= 0);
   runtime->flows.on_close = conn_close_callback;
@@ -665,45 +713,56 @@ static void test_shared_socket_cross_backend(void) {
     protect_initial(packet + 600, QSR_QUIC_V1, i, 1, hello + 40, 40, 37);
     save_seed(i == 0 ? "initial/connection-a" : "initial/connection-b", packet, sizeof(packet));
     handle_client_packet(&dp, packet, sizeof(packet), &client, sizeof(struct sockaddr_in), i + 1);
+    sender_flush(&dp.sender);
     ASSERT_TRUE(recv(backend_fds[i], buffer, sizeof(buffer), 0) == sizeof(packet));
     ASSERT_TRUE(memcmp(buffer, packet, sizeof(packet)) == 0);
-    /* A bare Initial, which anyone can spoof, never displaces the first connection. */
-    const qsr_flow_t *flow = qsr_flow_table_get(&runtime->flows, &client, sizeof(struct sockaddr_in));
-    ASSERT_TRUE(flow != nullptr && memcmp(&flow->backend_addr, &backends[0], sizeof(backends[0])) == 0);
   }
-  uint8_t short_packet[] = {0x40, 0xa0, 2, 3, 4, 5, 6, 7, 0, 0xff};
-  handle_client_packet(&dp, short_packet, sizeof(short_packet), &client, sizeof(struct sockaddr_in), 3);
-  sender_flush(&dp.sender);
-  ASSERT_TRUE(recv(backend_fds[0], buffer, sizeof(buffer), 0) == sizeof(short_packet));
-  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) < 0 && errno == EAGAIN);
-
-  /* Both backends choose a CID. Answering B with B's CID is what makes B the default. */
+  const socklen_t len = sizeof(struct sockaddr_in);
   dp.main_fd = client_fd;
   uint8_t handshake[] = {0xe0, 0, 0, 0, 1, 1, 9, 8, 0xa0, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0};
   qsr_flow_t *flows[2];
   for (uint8_t i = 0; i < 2; i++) {
-    flows[i] = qsr_flow_table_get_backend(&runtime->flows, &client, sizeof(struct sockaddr_in), &backends[i],
-                                          sizeof(struct sockaddr_in));
-    ASSERT_TRUE(flows[i] != nullptr && !flows[i]->validated);
+    flows[i] = qsr_flow_table_get_backend(&runtime->flows, &client, len, &backends[i], len);
+    ASSERT_TRUE(flows[i] != nullptr);
     handshake[8] = (uint8_t)(0xa0U + i);
-    handle_backend_packet(&dp, flows[i], handshake, sizeof(handshake), &backends[i], sizeof(struct sockaddr_in), 3);
+    handle_backend_packet(&dp, flows[i], handshake, sizeof(handshake), &backends[i], len, 3);
+    /* So far the source may be spoofed, so nothing may be remembered about it. */
+    ASSERT_TRUE(!flows[i]->validated && runtime->sessions.count == 0U);
   }
-  sender_flush(&dp.sender);
-  uint8_t answer[] = {0xe0, 0, 0, 0, 1, 8, 0xa1, 2, 3, 4, 5, 6, 7, 0, 1, 9, 0, 0, 0, 0};
-  handle_client_packet(&dp, answer, sizeof(answer), &client, sizeof(struct sockaddr_in), 4);
-  sender_flush(&dp.sender);
-  ASSERT_TRUE(recv(backend_fds[1], buffer, sizeof(buffer), 0) == sizeof(answer));
-  ASSERT_TRUE(flows[1]->validated && !flows[0]->validated);
-  ASSERT_TRUE(qsr_flow_table_get(&runtime->flows, &client, sizeof(struct sockaddr_in)) == flows[1]);
-  /* An unknown CID follows the default; the CID that A chose still reaches A. */
-  const uint8_t cids[] = {0xbb, 0xa0};
-  const int expected[] = {backend_fds[1], backend_fds[0]};
-  for (size_t i = 0; i < 2; i++) {
-    short_packet[1] = cids[i];
-    handle_client_packet(&dp, short_packet, sizeof(short_packet), &client, sizeof(struct sockaddr_in), 5);
+
+  /* CIDs chosen by a backend reach that backend only. Any other CID was agreed
+   * upon in encrypted frames and reaches both: neither connection can lose it,
+   * whoever opened the other one. The last two rows come from a new client
+   * address, as after NAT rebinding. */
+  const struct sockaddr_storage rebound = loopback(40011);
+  const struct {
+    const struct sockaddr_storage *source;
+    uint8_t cid;
+    bool expected[2];
+    bool validated[2];
+  } steps[] = {
+      {&client, 0xbb, {true, true}, {false, false}},
+      {&client, 0xa1, {false, true}, {false, true}},
+      {&client, 0xbb, {true, true}, {false, true}},
+      {&client, 0xa0, {true, false}, {true, true}},
+      {&client, 0xbb, {true, true}, {true, true}},
+      {&rebound, 0xa0, {true, false}, {true, true}},
+      {&rebound, 0xa1, {false, true}, {true, true}},
+  };
+  uint8_t short_packet[] = {0x40, 0, 2, 3, 4, 5, 6, 7, 0, 0xff};
+  for (size_t step = 0; step < sizeof(steps) / sizeof(steps[0]); step++) {
+    short_packet[1] = steps[step].cid;
+    handle_client_packet(&dp, short_packet, sizeof(short_packet), steps[step].source, len, 4);
     sender_flush(&dp.sender);
-    ASSERT_TRUE(recv(expected[i], buffer, sizeof(buffer), 0) == sizeof(short_packet));
+    for (size_t i = 0; i < 2; i++) {
+      const ssize_t received = recv(backend_fds[i], buffer, sizeof(buffer), 0);
+      ASSERT_TRUE(received == (steps[step].expected[i] ? (ssize_t)sizeof(short_packet) : -1));
+      ASSERT_TRUE(flows[i]->validated == steps[step].validated[i]);
+    }
   }
+  ASSERT_TRUE(dp.metrics.copies == 3U && runtime->flows.count == 4U);
+  /* The tuple and a CID for the first flow, a CID for the second. */
+  ASSERT_TRUE(runtime->sessions.count == 3U);
 
   /* A client-chosen DCID that happens to decode as B's QUIC-LB server ID: the SNI, naming A, decides. */
   const qsr_quic_lb_server_id_t server_id = {.bytes = {2}, .len = 1};
@@ -719,6 +778,7 @@ static void test_shared_socket_cross_backend(void) {
   ASSERT_TRUE(lookup_quic_lb_cid(&runtime->config, initial, sizeof(initial), &other, &decoded, &decoded_len));
   ASSERT_TRUE(memcmp(&decoded, &backends[1], sizeof(struct sockaddr_in)) == 0);
   handle_client_packet(&dp, initial, sizeof(initial), &other, sizeof(struct sockaddr_in), 6);
+  sender_flush(&dp.sender);
   ASSERT_TRUE(recv(backend_fds[0], buffer, sizeof(buffer), 0) == sizeof(initial));
   /* An Initial that its DCID does not decrypt continues a connection, so there the server ID decides. */
   initial[13] = 77;
@@ -733,6 +793,56 @@ static void test_shared_socket_cross_backend(void) {
   close(backend_fds[0]);
   close(backend_fds[1]);
   free(pending);
+  free(runtime);
+}
+
+static void test_new_connection_limits(void) {
+  /* Two packets fit in a burst of 100 ms at 60 ms apart; later ones wait for their turn. */
+  uint64_t next = 0;
+  const uint64_t interval = 60000000U;
+  ASSERT_TRUE(take_initial_slot(&next, 1000, interval));
+  ASSERT_TRUE(take_initial_slot(&next, 1000, interval));
+  ASSERT_TRUE(!take_initial_slot(&next, 1000, interval));
+  ASSERT_TRUE(!take_initial_slot(&next, 1000 + interval / 4, interval));
+  ASSERT_TRUE(take_initial_slot(&next, 1000 + interval, interval));
+  ASSERT_TRUE(!take_initial_slot(&next, 1000 + interval, interval));
+
+  qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
+  ASSERT_TRUE(runtime != nullptr);
+  qsr_config_default(&runtime->config);
+  runtime->config.max_initials_per_source = 2;
+  runtime->config.max_initials = 0;
+  memset(test_buckets, 0, sizeof(test_buckets));
+  qsr_dataplane_t dp = {.runtime = runtime, .source_buckets = test_buckets};
+  struct sockaddr_storage familiar;
+  struct sockaddr_storage neighbour;
+  struct sockaddr_storage stranger;
+  (void)numeric_address("198.51.100.1", "1000", &familiar);
+  (void)numeric_address("::ffff:198.51.100.200", "2000", &neighbour);
+  (void)numeric_address("2001:db8::1", "3000", &stranger);
+  ASSERT_TRUE(admit_new_connection(&dp, &familiar, 5) && admit_new_connection(&dp, &neighbour, 5));
+  ASSERT_TRUE(!admit_new_connection(&dp, &familiar, 5) && dp.metrics.rate_limited == 1U);
+  ASSERT_TRUE(admit_new_connection(&dp, &stranger, 5) && admit_new_connection(&dp, &familiar, 6));
+
+  /* A client that answers its backend makes its network familiar, which gives it the reserved share. */
+  ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 1) == QSR_OK);
+  ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 16) == QSR_OK);
+  qsr_flow_t *flow = qsr_flow_table_put(&runtime->flows, &familiar, sizeof(struct sockaddr_in), &stranger,
+                                        sizeof(struct sockaddr_in6), open("/dev/null", O_RDONLY), 6);
+  ASSERT_TRUE(flow != nullptr);
+  const uint8_t reply[] = {0xe0, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4, 0, 0, 0, 0};
+  const uint8_t answer[] = {0x40, 1, 2, 3, 4, 0};
+  learn_backend_cid(runtime, flow, reply, sizeof(reply), 6);
+  runtime->config.max_initials = 1000;
+  dp.next_unfamiliar_initial_ns = UINT64_MAX;
+  ASSERT_TRUE(!admit_new_connection(&dp, &neighbour, 7) && !admit_new_connection(&dp, &stranger, 7));
+  ASSERT_TRUE(dp.metrics.overload_drops == 2U);
+  flow_check_validated(&dp, flow, answer, sizeof(answer), 7);
+  ASSERT_TRUE(flow->validated);
+  ASSERT_TRUE(admit_new_connection(&dp, &neighbour, 8) && !admit_new_connection(&dp, &stranger, 8));
+  ASSERT_TRUE(!admit_new_connection(&dp, &neighbour, 7 + QSR_FAMILIAR_SECONDS));
+  qsr_flow_table_free(&runtime->flows);
+  qsr_session_table_free(&runtime->sessions);
   free(runtime);
 }
 
@@ -1078,7 +1188,8 @@ static void test_quic_lb_routing(void) {
   runtime->config.max_initials_per_source = 0;
   ASSERT_TRUE(qsr_flow_table_init(&runtime->flows, 16) == QSR_OK);
   ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 1024) == QSR_OK);
-  qsr_dataplane_t dp = {.runtime = runtime, .main_fd = -1, .epoll_fd = epoll_create1(EPOLL_CLOEXEC)};
+  qsr_dataplane_t dp = {.runtime = runtime, .source_buckets = test_buckets, .main_fd = -1,
+                        .epoll_fd = epoll_create1(EPOLL_CLOEXEC)};
   ASSERT_TRUE(dp.epoll_fd >= 0);
   runtime->flows.on_close = conn_close_callback;
   runtime->flows.on_close_userdata = &dp;
@@ -1155,21 +1266,12 @@ static void test_quic_lb_routing(void) {
   free(runtime);
 }
 
-static socklen_t numeric_address(const char *host, const char *port, struct sockaddr_storage *addr) {
-  const struct addrinfo hints = {.ai_socktype = SOCK_DGRAM, .ai_flags = AI_NUMERICHOST | AI_NUMERICSERV};
-  struct addrinfo *result = nullptr;
-  ASSERT_TRUE(getaddrinfo(host, port, &hints, &result) == 0);
-  memcpy(addr, result->ai_addr, result->ai_addrlen);
-  const socklen_t len = result->ai_addrlen;
-  freeaddrinfo(result);
-  return len;
-}
-
 /* SNI and QUIC-LB routing must both pick the client's family, and one the transparent bind accepts. */
 static void test_dual_stack_routing(void) {
   qsr_runtime_t *runtime = calloc(1, sizeof(*runtime));
-  qsr_pending_initial_table_t *pending = calloc(1, sizeof(*pending));
+  qsr_pending_table_t *pending = calloc(1, sizeof(*pending));
   ASSERT_TRUE(runtime != nullptr && pending != nullptr);
+  qsr_dataplane_t dp = {.runtime = runtime, .pending = pending};
   qsr_config_t *config = &runtime->config;
   qsr_config_default(config);
   ASSERT_TRUE(qsr_session_table_init(&runtime->sessions, 32) == QSR_OK);
@@ -1206,12 +1308,11 @@ static void test_dual_stack_routing(void) {
   for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
     struct sockaddr_storage client = {0};
     const socklen_t client_len = numeric_address(cases[i].client, "41000", &client);
-    struct sockaddr_storage backend;
-    socklen_t backend_len = 0;
-    qsr_pending_initial_t *entry = nullptr;
-    ASSERT_TRUE(route_initial_datagram(config, pending, packet, sizeof(packet), &initial, &client, client_len, 1,
-                                       &backend, &backend_len, nullptr, &entry, nullptr) == QSR_OK);
-    pending_initial_remove(pending, entry);
+    qsr_client_hello_t result;
+    ASSERT_TRUE(route_initial_datagram(&dp, packet, sizeof(packet), &initial, &client, client_len, 1, &result) ==
+                QSR_OK);
+    struct sockaddr_storage backend = result.backend;
+    socklen_t backend_len = result.backend_len;
     ASSERT_TRUE(backend_len == cases[i].backend_len && memcmp(&backend, cases[i].backend, backend_len) == 0);
     struct sockaddr_storage local;
     socklen_t local_len = 0;
@@ -1296,6 +1397,7 @@ int main(int argc, char **argv) {
   test_kubernetes_symlink_reload();
   test_coalesced_initials();
   test_shared_socket_cross_backend();
+  test_new_connection_limits();
   test_logging_backpressure();
   test_logging_upstream_addr();
   test_transparent_via_and_reroute();

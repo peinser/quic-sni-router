@@ -24,6 +24,7 @@ data:
     sessions:
       idleTimeout: {{ .Values.config.sessions.idleTimeout | quote }}
       maxSessions: {{ .Values.config.sessions.maxSessions | int64 }}
+      maxInitials: {{ .Values.config.sessions.maxInitials | int64 }}
       maxInitialsPerSource: {{ .Values.config.sessions.maxInitialsPerSource | int64 }}
     {{- if (.Values.config.metrics).listen }}
     metrics:

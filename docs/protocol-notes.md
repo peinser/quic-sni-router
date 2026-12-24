@@ -43,13 +43,13 @@ The CRYPTO extractor accepts the frame types legal in Initial space:
 
 Anything else returns `QSR_ERR_UNSUPPORTED` and the datagram is dropped. The reassembly buffer is bounded at `QSR_MAX_CLIENT_HELLO_SIZE` (8 KiB) - a real ClientHello, even with the QUIC `quic_transport_parameters` extension, fits comfortably below this.
 
-If a fresh client Initial decrypts cleanly but does not yet contain enough contiguous CRYPTO bytes to read SNI, the router keeps a bounded pending entry keyed by source tuple plus Initial DCID/SCID. Later Initial datagrams for that key are merged into the same CRYPTO stream; once SNI is available, all buffered original datagrams are forwarded unchanged to the selected backend. Pending entries are capped at 64 concurrent entries, 8 datagrams per entry, 1500 bytes per datagram, and expire after 5 seconds of inactivity.
+If a fresh client Initial decrypts cleanly but does not yet contain enough contiguous CRYPTO bytes to read SNI, the router stores the datagram under a keyed hash of its source tuple, DCID and SCID. Once a later datagram completes the SNI, all stored datagrams are forwarded unchanged to the selected backend, in arrival order. The table holds 8192 datagrams of up to 1500 bytes, at most 8 per ClientHello, for up to 5 seconds. When a set of 8 slots is full, the oldest datagram in it is replaced.
 
 ## Session pinning, flows, and rebinding
 
-- Each client tuple gets a **flow**: a dedicated, explicitly bound and connected UDP socket toward its backend. The kernel filters unrelated source endpoints; the receiving fd identifies the client even with zero-length or rotated CIDs. Replies leave the listen socket with the original local address/interface selected using packet-info ancillary data. The source-port space, descriptor limit, and configured flow capacity all bound concurrency. A tuple can have a second flow to another backend; it becomes the primary once the client uses a CID chosen by that backend. Flows without such proof expire after 10 seconds.
-- Tuple alias (client `(addr,port)` -> backend) is the fast path for client-to-backend classification.
-- Long-header DCID and (DCID, SCID) pair aliases are learned from client Initials, and the server-chosen SCID is learned from backend long-header responses (Initial, Handshake, Retry). A NAT rebinding that lands on a learned CID can recover the session; backend return traffic needs no CID inspection at all.
+- Each client tuple gets a **flow**: a dedicated, explicitly bound and connected UDP socket toward its backend. The kernel filters unrelated source endpoints; the receiving fd identifies the client even with zero-length or rotated CIDs. Replies leave the listen socket with the original local address/interface selected using packet-info ancillary data. The source-port space, descriptor limit, and configured flow capacity all bound concurrency. A tuple can have flows to four backends. A flow is validated once the client uses a CID chosen by its backend; without that it expires after 10 seconds.
+- A tuple with one flow needs one lookup per client packet. With several flows, the packet's DCID is compared with the CIDs each backend chose in its long headers. A DCID that matches none of them came from an encrypted NEW_CONNECTION_ID frame, and the packet is copied to every flow of the tuple. The wrong backends discard it, possibly with a stateless reset, which the client ignores because the token does not match.
+- When a flow is validated, the client tuple and the CIDs its backend chose (from Initial, Handshake or Retry) are added to the session table. A NAT rebinding that lands on a known CID can recover the session; backend return traffic needs no CID inspection at all.
 - Short-header rebinding is best-effort: QUIC short headers do not self-describe the DCID length, so the router tries learned CID-length candidates from longest to shortest. On match the new client tuple is bound to the backend, and the next client packet flows through a fresh upstream socket (the backend sees a path migration and validates it per RFC 9000 section 9).
 - Idle expiry uses `CLOCK_MONOTONIC` so an NTP step does not prematurely kill or indefinitely extend sessions.
 - The session table uses open-addressing with backward-shift deletion. Expiry runs in-place; there is no rebuild step. The flow table is slot-stable (epoll carries slot indices) with the same probe-cluster reinsertion on delete.
@@ -69,11 +69,8 @@ If a fresh client Initial decrypts cleanly but does not yet contain enough conti
           | parse Initial header
           | decrypt Initial only far enough to read TLS ClientHello SNI
           | lookup SNI -> backend_ip:443
-          | learn aliases:
-          |   client tuple              -> backend
-          |   (DCID=C1, SCID=C2)        -> backend
-          |   single DCID C1            -> backend
           | open per-client flow socket (router ephemeral port)
+          | remember C1 on the flow, for retransmissions and 0-RTT
           v
    backend_ip:443
 
@@ -86,7 +83,8 @@ If a fresh client Initial decrypts cleanly but does not yet contain enough conti
    quic-sni-router (this client's flow socket)
           |
           | the receiving fd identifies the client; no lookup
-          | learn server SCID -> backend (for later NAT rebinding)
+          | remember the server's SCID on the flow; once the client uses
+          | it, add it to the session table (for later NAT rebinding)
           v
    client_ip:client_port  (sent from the router's :443 listen socket)
 ```
@@ -95,7 +93,7 @@ The important part is step 2. A backend's UDP tuple is shared by all connections
 
 For day-to-day troubleshooting, enable `logging.connections: true` in the router config (hot-reloadable, available in all builds). It logs one line per backend flow establishment (`conn: open src=... sni=... scid=... backend=... via=...`) and one per teardown (`conn: close ... via=... reason=idle|evicted|reload|shutdown|error duration=...s`), which is enough to correlate a frontend client tuple with its backend session without per-packet volume: `via` is the upstream source address and port the backend sees as its peer, so a backend log entry from that tuple maps to the client in `src`. The `scid` is the client's Initial SCID when the flow was routed by SNI, `-` when the flow was re-established from learned session state. A `-` on a fresh SNI-routed flow is also normal: it means the client chose a zero-length source connection ID, which Chromium-based browsers do, so browser traffic shows `scid=-` while most native QUIC stacks show a real value. IPv4 clients reaching a dual-stack listener are logged as plain `a.b.c.d:port`, not in the kernel's `[::ffff:a.b.c.d]` mapped form.
 
-For deeper production diagnosis, deploy the matching `-debug` image tag and set `QSR_DEBUG_PACKETS=1` on the router pod. It logs one line per forwarded/dropped packet with packet kind, source tuple, backend-source classification, selected destination, and routing decision (`fresh_sni`, `tuple`, `short_cid_rebind`, `drop_initial_route`, etc.). Default images compile this packet logging path out entirely; debug images compile it in but stay quiet unless the environment variable is enabled. Do not leave packet logging enabled under normal traffic volume.
+For deeper production diagnosis, deploy the matching `-debug` image tag and set `QSR_DEBUG_PACKETS=1` on the router pod. It logs one line per forwarded/dropped packet with packet kind, source tuple, backend-source classification, selected destination, and routing decision (`flow`, `fresh_sni`, `tuple`, `learned`, `quic_lb`, `drop_unroutable`, etc.). Default images compile this packet logging path out entirely; debug images compile it in but stay quiet unless the environment variable is enabled. Do not leave packet logging enabled under normal traffic volume.
 
 ### Established short-header flow
 
@@ -119,7 +117,7 @@ backend return packet:
    forward datagram unchanged from the :443 listen socket
 ```
 
-The router does not decrypt Handshake or 1-RTT packets. It only uses visible QUIC header CIDs plus the learned tuple aliases.
+The router does not decrypt Handshake or 1-RTT packets. It only uses visible QUIC header CIDs plus the client tuple.
 
 ### NAT rebinding flow
 
@@ -151,7 +149,7 @@ old connection: client A tuple -> backend A
 kernel reuses same client tuple for fresh connection to backend B
 fresh Initial arrives
 old behaviour: tuple hit -> backend A        (wrong)
-new behaviour: Initial pair-CID lookup first; stale forward tuple ignored; route by SNI
+new behaviour: tuple ignored for Initials; route by SNI
 
 backend reverse tuple bug:
 
@@ -182,9 +180,9 @@ new behaviour: per-client upstream flow sockets; the receiving fd IS the
 
 ## Current performance considerations
 
-- Fresh handshakes are the expensive path because the router must perform Initial header protection removal, AES-GCM decrypt, CRYPTO frame extraction, TLS ClientHello parsing, SNI lookup, and several session-table inserts.
-- Established sessions are much cheaper: client-to-backend is one tuple lookup plus a flow lookup and datagram forwarding, no crypto; backend-to-client is fd dispatch with zero table lookups (plus a two-bit header peek for SCID learning).
+- Fresh handshakes are the expensive path because the router must perform Initial header protection removal, AES-GCM decrypt, CRYPTO frame extraction, TLS ClientHello parsing, SNI lookup, and opening a socket.
+- Established sessions are much cheaper: client-to-backend is one flow lookup and datagram forwarding, no crypto; backend-to-client is fd dispatch with zero table lookups (plus a two-bit header peek for SCID learning).
 - Configured-backend checks use the route table's resolved backend-address index, so they are bounded hash lookups rather than route-count scans.
-- Short-header CID lookup tries possible CID lengths from longest down to `QSR_MIN_LEARNED_CID_LEN`. It only runs on client tuple misses (NAT rebinds), and skips lengths never learned.
+- Short-header CID lookup tries possible CID lengths from longest down to `QSR_MIN_LEARNED_CID_LEN`. It only runs for clients that changed address or use several backends, and skips lengths never learned.
 
 `io_uring` was prototyped but the path served `submit; wait_cqe` per packet and was strictly slower than `recvmmsg` + `sendmmsg`. It has been removed; a future async-batched rewrite (multishot recv, registered buffers) is the right way to revisit.

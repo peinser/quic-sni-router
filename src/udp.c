@@ -47,10 +47,17 @@ enum : size_t { QSR_UDP_RECV_BUFFER_SIZE = 65536U };
 enum : size_t { QSR_UDP_RECV_CMSG_SIZE = 256U };
 enum : size_t { QSR_SESSION_EXPIRE_MIN_SCAN = 1024U };
 enum : size_t { QSR_SESSION_EXPIRE_MAX_SCAN = 16384U };
-enum : size_t { QSR_PENDING_INITIAL_CAPACITY = 64U };
-enum : size_t { QSR_PENDING_INITIAL_MAX_PACKETS = 8U };
-enum : time_t { QSR_PENDING_INITIAL_IDLE_SECONDS = 5 };
+/* A ClientHello spans at most as many datagrams as fit in one set. */
+enum : size_t { QSR_PENDING_SETS = 1024U };
+enum : size_t { QSR_PENDING_SET_SIZE = 8U };
+enum : time_t { QSR_PENDING_SECONDS = 5 };
 enum : size_t { QSR_SOURCE_BUCKETS = 65536U };
+/* How long a source prefix counts as familiar after completing a handshake. */
+enum : time_t { QSR_FAMILIAR_SECONDS = 86400 };
+/* How far Initials may run ahead of sessions.maxInitials. */
+enum : uint64_t { QSR_INITIAL_BURST_NANOSECONDS = 100000000U };
+/* Shorter server CIDs match packets of other connections by chance too often. */
+enum : size_t { QSR_MIN_FLOW_CID_LEN = 4U };
 /* Non-flow fds need a few slots above the flow table: listen socket, epoll,
  * inotify, stdio, and the resolver's transient fds. */
 enum : size_t { QSR_NOFILE_SLACK = 32U };
@@ -72,7 +79,7 @@ enum : uint64_t {
 /*
  * Queued datagram. The payload is a borrowed pointer into buffers that stay
  * valid until the next flush point (the recv batch buffers between recvmmsg
- * rounds, or a pending-Initial entry until it is removed); enqueue therefore
+ * rounds, or a pending datagram until it is released); enqueue therefore
  * copies zero payload bytes. The destination is stored by value because it
  * may point into a flow slot, and a flow can be evicted (its slot zeroed) by
  * EMFILE recycling before the queue drains.
@@ -96,31 +103,43 @@ typedef struct qsr_udp_sender {
 #endif
 } qsr_udp_sender_t;
 
-typedef struct qsr_pending_initial {
-  bool used;
-  struct sockaddr_storage source;
-  socklen_t source_len;
-  uint8_t dcid[QSR_MAX_QUIC_CID_LEN];
-  size_t dcid_len;
-  uint8_t scid[QSR_MAX_QUIC_CID_LEN];
-  size_t scid_len;
-  qsr_session_key_t cid_key;
-  qsr_crypto_stream_t crypto;
-  uint8_t packets[QSR_PENDING_INITIAL_MAX_PACKETS][QSR_MAX_DATAGRAM_SIZE];
-  size_t packet_lens[QSR_PENDING_INITIAL_MAX_PACKETS];
-  size_t packet_count;
-  time_t last_seen;
-} qsr_pending_initial_t;
+/*
+ * A datagram with part of a ClientHello, kept until the rest arrives. The table
+ * is set-associative: all datagrams of one ClientHello are in the set its key
+ * selects, and a full set replaces its oldest datagram. The key hash is secret,
+ * so a flood cannot aim at one set and has to replace everything to replace
+ * anything.
+ */
+typedef struct qsr_pending_datagram {
+  uint64_t key;      /* keyed hash of source, DCID and SCID */
+  uint64_t sequence; /* arrival order; 0 = unused */
+  time_t received_at;
+  size_t packet_len;
+  size_t plaintext_len;
+  uint8_t packet[QSR_MAX_DATAGRAM_SIZE];
+  uint8_t plaintext[QSR_MAX_DATAGRAM_SIZE]; /* decrypted frames of its Initial packets */
+} qsr_pending_datagram_t;
 
-typedef struct qsr_pending_initial_table {
-  qsr_pending_initial_t entries[QSR_PENDING_INITIAL_CAPACITY];
-  size_t next_evict;
-} qsr_pending_initial_table_t;
+typedef struct qsr_pending_table {
+  qsr_pending_datagram_t sets[QSR_PENDING_SETS][QSR_PENDING_SET_SIZE];
+  uint64_t last_sequence;
+} qsr_pending_table_t;
 
-/* Flow-opening packets in one second from the source prefixes that hash to this bucket. */
+/* What route_initial_datagram found out about a complete ClientHello. */
+typedef struct qsr_client_hello {
+  qsr_sni_t sni;
+  struct sockaddr_storage backend;
+  socklen_t backend_len;
+  qsr_pending_datagram_t *earlier[QSR_PENDING_SET_SIZE]; /* its previous datagrams, in arrival order */
+  size_t earlier_count;
+} qsr_client_hello_t;
+
+/* State of the source prefixes that hash to one bucket. */
 typedef struct qsr_source_bucket {
   time_t second;
-  size_t packets;
+  size_t packets;         /* flow-opening packets in that second */
+  uint64_t familiar_hash; /* the last of these prefixes to complete a handshake */
+  time_t familiar_at;
 } qsr_source_bucket_t;
 
 /*
@@ -129,8 +148,10 @@ typedef struct qsr_source_bucket {
  */
 typedef struct qsr_dataplane {
   qsr_runtime_t *runtime;
-  qsr_pending_initial_table_t *pending_initials;
+  qsr_pending_table_t *pending;
   qsr_source_bucket_t *source_buckets; /* QSR_SOURCE_BUCKETS entries */
+  uint64_t next_initial_ns;            /* see take_initial_slot */
+  uint64_t next_unfamiliar_initial_ns;
   qsr_udp_sender_t sender;
   int main_fd;
   int epoll_fd; /* -1 on platforms without epoll */
@@ -675,90 +696,55 @@ static void flow_set_conn_metadata(qsr_flow_t *flow, const char *sni, const uint
   }
 }
 
-[[nodiscard]] static bool pending_initial_matches(const qsr_pending_initial_t *entry,
-                                                  const struct sockaddr_storage *source, socklen_t source_len,
-                                                  const qsr_quic_initial_t *initial) {
-  return entry->used && entry->source_len == source_len && memcmp(&entry->source, source, source_len) == 0 &&
-         entry->dcid_len == initial->dcid_len && entry->scid_len == initial->scid_len &&
-         memcmp(entry->dcid, initial->dcid, initial->dcid_len) == 0 &&
-         memcmp(entry->scid, initial->scid, initial->scid_len) == 0;
+static uint64_t pending_key(const struct sockaddr_storage *source, socklen_t source_len,
+                            const qsr_quic_initial_t *initial) {
+  uint8_t bytes[sizeof(*source) + 2U + QSR_MAX_QUIC_CID_LEN + QSR_MAX_QUIC_CID_LEN] = {0};
+  memcpy(bytes, source, source_len);
+  uint8_t *cids = bytes + sizeof(*source);
+  cids[0] = (uint8_t)initial->dcid_len;
+  cids[1] = (uint8_t)initial->scid_len;
+  memcpy(cids + 2U, initial->dcid, initial->dcid_len);
+  memcpy(cids + 2U + QSR_MAX_QUIC_CID_LEN, initial->scid, initial->scid_len);
+  return qsr_hash_bytes(bytes, sizeof(bytes));
 }
 
-static qsr_pending_initial_t *pending_initial_get(qsr_pending_initial_table_t *table,
-                                                  const struct sockaddr_storage *source, socklen_t source_len,
-                                                  const qsr_quic_initial_t *initial, time_t now) {
-  for (size_t i = 0U; i < QSR_PENDING_INITIAL_CAPACITY; i++) {
-    if (pending_initial_matches(&table->entries[i], source, source_len, initial)) {
-      table->entries[i].last_seen = now;
-      return &table->entries[i];
+/* Collect the stored datagrams with this key into `found`, oldest first. */
+static size_t pending_find(qsr_pending_table_t *table, uint64_t key, time_t now,
+                           qsr_pending_datagram_t *found[QSR_PENDING_SET_SIZE]) {
+  qsr_pending_datagram_t *set = table->sets[key % QSR_PENDING_SETS];
+  size_t count = 0U;
+  for (size_t i = 0U; i < QSR_PENDING_SET_SIZE; i++) {
+    if (set[i].sequence == 0U || set[i].key != key || now - set[i].received_at >= QSR_PENDING_SECONDS) {
+      continue;
     }
-  }
-  for (size_t i = 0U; i < QSR_PENDING_INITIAL_CAPACITY; i++) {
-    if (!table->entries[i].used) {
-      qsr_pending_initial_t *entry = &table->entries[i];
-      memset(entry, 0, sizeof(*entry));
-      entry->used = true;
-      memcpy(&entry->source, source, sizeof(*source));
-      entry->source_len = source_len;
-      memcpy(entry->dcid, initial->dcid, initial->dcid_len);
-      entry->dcid_len = initial->dcid_len;
-      memcpy(entry->scid, initial->scid, initial->scid_len);
-      entry->scid_len = initial->scid_len;
-      entry->cid_key = qsr_session_cid_key(initial->dcid, initial->dcid_len, initial->scid, initial->scid_len);
-      qsr_crypto_stream_init(&entry->crypto);
-      entry->last_seen = now;
-      return entry;
+    size_t position = count++;
+    for (; position > 0U && found[position - 1U]->sequence > set[i].sequence; position--) {
+      found[position] = found[position - 1U];
     }
+    found[position] = &set[i];
   }
-
-  qsr_pending_initial_t *entry = &table->entries[table->next_evict++ % QSR_PENDING_INITIAL_CAPACITY];
-  memset(entry, 0, sizeof(*entry));
-  entry->used = true;
-  memcpy(&entry->source, source, sizeof(*source));
-  entry->source_len = source_len;
-  memcpy(entry->dcid, initial->dcid, initial->dcid_len);
-  entry->dcid_len = initial->dcid_len;
-  memcpy(entry->scid, initial->scid, initial->scid_len);
-  entry->scid_len = initial->scid_len;
-  entry->cid_key = qsr_session_cid_key(initial->dcid, initial->dcid_len, initial->scid, initial->scid_len);
-  qsr_crypto_stream_init(&entry->crypto);
-  entry->last_seen = now;
-  return entry;
+  return count;
 }
 
-static void pending_initial_remove(qsr_pending_initial_table_t *table, const qsr_pending_initial_t *entry) {
-  if (entry == nullptr) {
-    return;
-  }
-  const size_t index = (size_t)(entry - table->entries);
-  if (index < QSR_PENDING_INITIAL_CAPACITY) {
-    memset(&table->entries[index], 0, sizeof(table->entries[index]));
-  }
-}
-
-static void pending_initial_expire(qsr_pending_initial_table_t *table, time_t now) {
-  for (size_t i = 0U; i < QSR_PENDING_INITIAL_CAPACITY; i++) {
-    if (table->entries[i].used && now - table->entries[i].last_seen >= QSR_PENDING_INITIAL_IDLE_SECONDS) {
-      memset(&table->entries[i], 0, sizeof(table->entries[i]));
+/* Returns true if this replaced a datagram that was still waiting. */
+static bool pending_store(qsr_pending_table_t *table, uint64_t key, const uint8_t *packet, size_t packet_len,
+                          const uint8_t *plaintext, size_t plaintext_len, time_t now) {
+  qsr_pending_datagram_t *set = table->sets[key % QSR_PENDING_SETS];
+  qsr_pending_datagram_t *slot = &set[0];
+  for (size_t i = 1U; i < QSR_PENDING_SET_SIZE; i++) {
+    if (set[i].sequence < slot->sequence) {
+      slot = &set[i];
     }
   }
-}
-
-static void pending_initial_append_packet(qsr_pending_initial_t *entry, const uint8_t *packet, size_t packet_len) {
-  if (entry == nullptr || packet == nullptr || packet_len > QSR_MAX_DATAGRAM_SIZE) {
-    return;
-  }
-  for (size_t i = 0U; i < entry->packet_count; i++) {
-    if (entry->packet_lens[i] == packet_len && memcmp(entry->packets[i], packet, packet_len) == 0) {
-      return;
-    }
-  }
-  if (entry->packet_count >= QSR_PENDING_INITIAL_MAX_PACKETS) {
-    return;
-  }
-  memcpy(entry->packets[entry->packet_count], packet, packet_len);
-  entry->packet_lens[entry->packet_count] = packet_len;
-  entry->packet_count++;
+  const bool replaced = slot->sequence != 0U && now - slot->received_at < QSR_PENDING_SECONDS;
+  slot->key = key;
+  slot->sequence = ++table->last_sequence;
+  slot->received_at = now;
+  slot->packet_len = packet_len;
+  slot->plaintext_len = plaintext_len;
+  memcpy(slot->packet, packet, packet_len);
+  memcpy(slot->plaintext, plaintext, plaintext_len);
+  return replaced;
 }
 
 [[nodiscard]] static qsr_status_t split_listen(const char *listen, char *host, size_t host_len, char *port,
@@ -797,44 +783,44 @@ static void pending_initial_append_packet(qsr_pending_initial_t *entry, const ui
 
 [[nodiscard]] static qsr_status_t route_crypto_stream(const qsr_config_t *config, const qsr_crypto_stream_t *crypto,
                                                       const struct sockaddr_storage *source,
-                                                      struct sockaddr_storage *backend, socklen_t *backend_len,
-                                                      qsr_sni_t *sni_out) {
+                                                      qsr_client_hello_t *hello) {
   const size_t contiguous_len = qsr_crypto_stream_contiguous_len(crypto);
   if (contiguous_len == 0U) {
     return QSR_ERR_TRUNCATED;
   }
 
-  qsr_sni_t sni;
-  qsr_status_t status = qsr_tls_client_hello_sni(crypto->data, contiguous_len, &sni);
+  const qsr_status_t status = qsr_tls_client_hello_sni(crypto->data, contiguous_len, &hello->sni);
   if (status != QSR_OK) {
     return status;
   }
 
-  const qsr_route_t *route = qsr_route_table_lookup(&config->routes, sni.name);
+  const qsr_route_t *route = qsr_route_table_lookup(&config->routes, hello->sni.name);
   if (route == nullptr) {
     return QSR_ERR_NOT_FOUND;
   }
   if (!route->backend_resolved) {
     return QSR_ERR_INVALID;
   }
-  qsr_route_select_backend(route, source, backend, backend_len);
-  if (sni_out != nullptr) {
-    *sni_out = sni;
-  }
+  qsr_route_select_backend(route, source, &hello->backend, &hello->backend_len);
   return QSR_OK;
 }
 
-[[nodiscard]] static qsr_status_t
-route_initial_datagram(const qsr_config_t *config, qsr_pending_initial_table_t *pending_initials, const uint8_t *packet,
-                       size_t packet_len, const qsr_quic_initial_t *initial, const struct sockaddr_storage *source,
-                       socklen_t source_len, time_t now, struct sockaddr_storage *backend, socklen_t *backend_len,
-                       qsr_session_key_t *cid_key, qsr_pending_initial_t **pending_entry, qsr_sni_t *sni_out) {
-  /* The caller already parsed the Initial header (it needed the CIDs for the
-   * pair-alias lookup); reuse it instead of parsing the packet a second time. */
-  if (cid_key != nullptr) {
-    *cid_key = qsr_session_cid_key(initial->dcid, initial->dcid_len, initial->scid, initial->scid_len);
+/*
+ * Decrypt the Initial packets of a datagram and route by the SNI in the
+ * ClientHello. The caller already parsed the first Initial header. Returns
+ * QSR_ERR_TRUNCATED, and keeps the datagram, if the rest of the ClientHello is
+ * still to come.
+ */
+[[nodiscard]] static qsr_status_t route_initial_datagram(qsr_dataplane_t *dp, const uint8_t *packet, size_t packet_len,
+                                                         const qsr_quic_initial_t *initial,
+                                                         const struct sockaddr_storage *source, socklen_t source_len,
+                                                         time_t now, qsr_client_hello_t *hello) {
+  hello->earlier_count = 0U;
+  uint8_t frames[QSR_MAX_DATAGRAM_SIZE];
+  size_t frames_len = 0U;
+  if (packet_len > sizeof(frames)) {
+    return QSR_ERR_INVALID;
   }
-
   qsr_crypto_stream_t crypto;
   qsr_crypto_stream_init(&crypto);
   size_t offset = 0;
@@ -885,31 +871,43 @@ route_initial_datagram(const qsr_config_t *config, qsr_pending_initial_table_t *
     if (status != QSR_OK && status != QSR_ERR_NOT_FOUND) {
       return status;
     }
+    /* Fits: a packet's plaintext is shorter than the packet. */
+    memcpy(frames + frames_len, plaintext.data, plaintext.len);
+    frames_len += plaintext.len;
     offset += size;
   }
 
-  qsr_pending_initial_t *entry = pending_initial_get(pending_initials, source, source_len, initial, now);
-  pending_initial_append_packet(entry, packet, packet_len);
-  qsr_crypto_stream_merge(&entry->crypto, &crypto);
-  if (pending_entry != nullptr) {
-    *pending_entry = entry;
+  const qsr_config_t *config = &dp->runtime->config;
+  qsr_status_t status = route_crypto_stream(config, &crypto, source, hello);
+  if (status != QSR_OK && status != QSR_ERR_TRUNCATED) {
+    return status;
   }
-  if (cid_key != nullptr) {
-    *cid_key = entry->cid_key;
+  /* Even if this datagram has the SNI, the backend needs the parts that came before it. */
+  const uint64_t key = pending_key(source, source_len, initial);
+  hello->earlier_count = pending_find(dp->pending, key, now, hello->earlier);
+  if (status == QSR_ERR_TRUNCATED && hello->earlier_count > 0U) {
+    for (size_t i = 0U; i < hello->earlier_count; i++) {
+      /* Parsed without error when it was stored. */
+      (void)qsr_quic_extract_crypto(hello->earlier[i]->plaintext, hello->earlier[i]->plaintext_len, &crypto);
+    }
+    status = route_crypto_stream(config, &crypto, source, hello);
   }
-  return route_crypto_stream(config, &entry->crypto, source, backend, backend_len, sni_out);
+  if (status == QSR_ERR_TRUNCATED && pending_store(dp->pending, key, packet, packet_len, frames, frames_len, now)) {
+    dp->metrics.pending_evictions++;
+  }
+  return status;
 }
 
 /*
  * Insert an alias owned by a flow (slot + generation id), so the expiry sweep
  * keeps it alive while the flow still carries traffic. The first live owner of
- * a CID keeps it: another client cannot redirect it to a different backend.
+ * a CID or tuple keeps it: nobody else can redirect it to a different backend.
  */
 static void put_alias(qsr_runtime_t *runtime, const qsr_session_key_t *key, const qsr_flow_t *flow, time_t now) {
   if (!key->has_cids && !key->has_tuple) {
     return;
   }
-  const qsr_session_t *existing = key->has_cids ? qsr_session_table_get(&runtime->sessions, key) : nullptr;
+  const qsr_session_t *existing = qsr_session_table_get(&runtime->sessions, key);
   if (existing != nullptr && existing->owner_flow_id != flow->id &&
       (existing->backend_addr_len != flow->backend_addr_len ||
        memcmp(&existing->backend_addr, &flow->backend_addr, flow->backend_addr_len) != 0)) {
@@ -922,30 +920,14 @@ static void put_alias(qsr_runtime_t *runtime, const qsr_session_key_t *key, cons
                                     qsr_flow_table_slot_of(&runtime->flows, flow), flow->id);
 }
 
-/* Remember the backend of a client tuple's primary flow, in case the flow itself gets evicted. */
-static void put_tuple_alias(qsr_runtime_t *runtime, const qsr_flow_t *flow, time_t now) {
-  const qsr_session_key_t key = qsr_session_tuple_key(&flow->client_addr, flow->client_addr_len);
-  put_alias(runtime, &key, flow, now);
-}
-
 /*
- * Learn forward-routing aliases from a client long-header packet: the DCID
- * (the server's CID once the handshake is underway, or the Retry SCID on a
- * post-Retry Initial) and the DCID+SCID pair both map to the backend, so
- * Initial retransmissions and NAT-rebound packets can be routed without
- * another ClientHello decrypt. The client's own SCID is deliberately NOT
- * aliased: backend return traffic arrives on per-flow sockets and never needs
- * a client-CID lookup, and storing it would only widen the false-match
- * surface of the short-header length scan.
+ * Remember the CIDs in a backend's long headers (Initial, Handshake or Retry).
+ * The client answers with them, which proves that it received the reply. The
+ * alias, which lets a client be found again after its address changed, waits for
+ * that proof: replies to spoofed Initials must not fill the session table.
  */
-static void learn_client_long_header_cids(qsr_runtime_t *runtime, const qsr_flow_t *flow, const uint8_t *packet,
-                                          size_t packet_len, time_t now) {
-  /*
-   * Hot-path short-circuit: with QUIC-LB this is called for every client
-   * packet, and the vast majority are short-header 1-RTT packets which can
-   * never contain learnable CIDs anyway. Peek the long-header bit (and the fixed bit, which qsr_quic_parse_long_header would
-   * also check) before paying the full parser invocation cost.
-   */
+static void learn_backend_cid(qsr_runtime_t *runtime, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
+                              time_t now) {
   if (packet_len == 0U || (packet[0] & 0x80U) == 0U || (packet[0] & 0x40U) == 0U) {
     return;
   }
@@ -953,98 +935,93 @@ static void learn_client_long_header_cids(qsr_runtime_t *runtime, const qsr_flow
   if (qsr_quic_parse_long_header(packet, packet_len, &header) != QSR_OK) {
     return;
   }
-
-  qsr_session_key_t dcid_key = qsr_session_single_cid_key(header.dcid, header.dcid_len);
-  qsr_session_key_t pair_key = qsr_session_cid_key(header.dcid, header.dcid_len, header.scid, header.scid_len);
-  put_alias(runtime, &dcid_key, flow, now);
-  put_alias(runtime, &pair_key, flow, now);
+  for (size_t i = 0U; i < flow->server_cid_count; i++) {
+    if (flow->server_cids[i].len == header.scid_len &&
+        memcmp(flow->server_cids[i].bytes, header.scid, header.scid_len) == 0) {
+      return;
+    }
+  }
+  qsr_cid_t *cid = &flow->server_cids[flow->server_cid_count == 0U ? 0U : 1U];
+  cid->len = (uint8_t)header.scid_len;
+  memcpy(cid->bytes, header.scid, header.scid_len);
+  if (flow->server_cid_count < 2U) {
+    flow->server_cid_count++;
+  }
+  if (flow->validated) {
+    const qsr_session_key_t key = qsr_session_single_cid_key(cid->bytes, cid->len);
+    put_alias(runtime, &key, flow, now);
+  }
 }
 
-/*
- * Learn the server-chosen SCID from a backend long-header packet (Initial,
- * Handshake, or Retry response) and alias it to the backend. A client's
- * subsequent packets carry that CID as their DCID, so this alias is what lets
- * short-header NAT rebinding and post-Retry Initials find the backend after
- * the client's tuple changed. The flow keeps it too: a client that uses it has
- * received the backend's reply, which a spoofed source cannot.
- */
-static void learn_backend_scid(qsr_runtime_t *runtime, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
-                               time_t now) {
-  if (packet_len == 0U || (packet[0] & 0x80U) == 0U || (packet[0] & 0x40U) == 0U) {
-    return;
-  }
-  qsr_quic_long_header_t header;
-  if (qsr_quic_parse_long_header(packet, packet_len, &header) != QSR_OK) {
-    return;
-  }
-  memcpy(flow->server_scid, header.scid, header.scid_len);
-  flow->server_scid_len = (uint8_t)header.scid_len;
-  flow->server_scid_known = true;
-  const qsr_session_key_t scid_key = qsr_session_single_cid_key(header.scid, header.scid_len);
-  put_alias(runtime, &scid_key, flow, now);
-}
-
-/* Does this client packet carry the connection ID that the flow's backend chose? */
-static bool flow_issued_dcid(const qsr_flow_t *flow, const uint8_t *packet, size_t packet_len) {
-  const size_t scid_len = flow->server_scid_len;
-  if (!flow->server_scid_known || packet_len == 0U) {
+/* Is this client packet addressed to `cid`? */
+static bool packet_has_dcid(const uint8_t *packet, size_t packet_len, const qsr_cid_t *cid) {
+  if (cid->len < QSR_MIN_FLOW_CID_LEN) {
     return false;
   }
   if ((packet[0] & 0x80U) != 0U) {
-    return packet_len >= 6U + scid_len && packet[5] == scid_len && memcmp(packet + 6U, flow->server_scid, scid_len) == 0;
+    return packet_len >= 6U + (size_t)cid->len && packet[5] == cid->len &&
+           memcmp(packet + 6U, cid->bytes, cid->len) == 0;
   }
-  /* A short header does not say how long its CID is, so an empty one identifies nothing. */
-  return scid_len > 0U && packet_len > scid_len && memcmp(packet + 1U, flow->server_scid, scid_len) == 0;
+  return packet_len > cid->len && memcmp(packet + 1U, cid->bytes, cid->len) == 0;
 }
 
-/*
- * The flow for a client packet, judged by its tuple. With two flows on one
- * tuple, prefer the one whose backend chose the packet's CID, starting with one
- * that still has to be validated: that is how it takes over.
- */
-static qsr_flow_t *select_client_flow(const qsr_flow_table_t *flows, const struct sockaddr_storage *source,
-                                      socklen_t source_len, const uint8_t *packet, size_t packet_len) {
-  qsr_flow_t *primary = qsr_flow_table_get(flows, source, source_len);
-  if (primary == nullptr || primary->sibling == 0U) {
-    return primary;
+/* Which of a client's flows, starting at `flow`, does the packet's DCID belong to? nullptr if unknown. */
+static qsr_flow_t *flow_of_dcid(const qsr_flow_table_t *flows, qsr_flow_t *flow, const uint8_t *packet,
+                                size_t packet_len) {
+  for (; flow != nullptr; flow = qsr_flow_table_next(flows, flow)) {
+    for (size_t i = 0U; i < flow->server_cid_count; i++) {
+      if (packet_has_dcid(packet, packet_len, &flow->server_cids[i])) {
+        return flow;
+      }
+    }
+    /* Retransmitted Initials and 0-RTT. */
+    if (packet_has_dcid(packet, packet_len, &flow->client_dcid)) {
+      return flow;
+    }
   }
-  qsr_flow_t *sibling = qsr_flow_table_slot(flows, primary->sibling - 1U);
-  if (sibling != nullptr && flow_issued_dcid(sibling, packet, packet_len) &&
-      (!sibling->validated || !flow_issued_dcid(primary, packet, packet_len))) {
-    return sibling;
-  }
-  return primary;
+  return nullptr;
 }
 
-/* Bookkeeping for a client packet that is about to be forwarded on `flow`. */
-static void flow_client_activity(qsr_dataplane_t *dp, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
+/* Keyed hash of the network a client is in: an IPv4 /24 or an IPv6 /64. */
+static uint64_t source_prefix_hash(const struct sockaddr_storage *source) {
+  if (source->ss_family == AF_INET6) {
+    const struct in6_addr *addr = &((const struct sockaddr_in6 *)source)->sin6_addr;
+    return IN6_IS_ADDR_V4MAPPED(addr) ? qsr_hash_bytes(&addr->s6_addr[12], 3U) : qsr_hash_bytes(addr->s6_addr, 8U);
+  }
+  return qsr_hash_bytes(&((const struct sockaddr_in *)source)->sin_addr, 3U);
+}
+
+/* Mark the flow as validated once a client packet shows that the client received something from the backend. */
+static void flow_check_validated(qsr_dataplane_t *dp, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
                                  time_t now) {
-  flow->last_seen = now;
-  flow->local_addr = dp->local_addr;
-  flow->local_ifindex = dp->local_ifindex;
   if (flow->validated) {
     return;
   }
-  if (flow_issued_dcid(flow, packet, packet_len)) {
-    flow->validated = true;
-    qsr_flow_table_promote(&dp->runtime->flows, flow);
-    put_tuple_alias(dp->runtime, flow, now);
-  } else if (flow->replied && !flow->server_scid_known) {
-    /* An established connection that moved here: its backend no longer sends long headers. */
-    flow->validated = true;
+  /* A moved connection knew its CID before it came here, so that proves nothing. */
+  bool answered = flow->moved && flow->replied;
+  bool proven = false;
+  for (size_t i = 0U; i < flow->server_cid_count && !flow->moved; i++) {
+    proven |= packet_has_dcid(packet, packet_len, &flow->server_cids[i]);
+    /* Too short to prove anything, so it is enough that the client left its own DCID behind. */
+    answered |= flow->server_cids[i].len < QSR_MIN_FLOW_CID_LEN &&
+                !packet_has_dcid(packet, packet_len, &flow->client_dcid);
   }
-}
-
-[[nodiscard]] static qsr_session_t *lookup_long_header_request_dcid(const qsr_config_t *runtime_config,
-                                                                    const qsr_session_table_t *sessions,
-                                                                    const qsr_quic_initial_t *initial) {
-  qsr_session_key_t dcid_key = qsr_session_single_cid_key(initial->dcid, initial->dcid_len);
-  qsr_session_t *session = qsr_session_table_get(sessions, &dcid_key);
-  if (session != nullptr &&
-      qsr_route_table_has_backend(&runtime_config->routes, &session->backend_addr, session->backend_addr_len)) {
-    return session;
+  if (!answered && !proven) {
+    return;
   }
-  return nullptr;
+  flow->validated = true;
+  const qsr_session_key_t tuple_key = qsr_session_tuple_key(&flow->client_addr, flow->client_addr_len);
+  put_alias(dp->runtime, &tuple_key, flow, now);
+  for (size_t i = 0U; i < flow->server_cid_count; i++) {
+    const qsr_session_key_t key = qsr_session_single_cid_key(flow->server_cids[i].bytes, flow->server_cids[i].len);
+    put_alias(dp->runtime, &key, flow, now);
+  }
+  if (proven) {
+    const uint64_t hash = source_prefix_hash(&flow->client_addr);
+    qsr_source_bucket_t *bucket = &dp->source_buckets[hash % QSR_SOURCE_BUCKETS];
+    bucket->familiar_hash = hash;
+    bucket->familiar_at = now;
+  }
 }
 
 [[nodiscard]] static qsr_session_t *lookup_short_header_cid(const qsr_session_table_t *sessions, const uint8_t *packet,
@@ -1210,6 +1187,12 @@ static void set_reuse_addr(int fd, int enabled) {
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled));
 }
 
+static void set_flows_reuse_addr(const qsr_flow_table_t *flows, const qsr_flow_t *flow, int enabled) {
+  for (; flow != nullptr; flow = qsr_flow_table_next(flows, flow)) {
+    set_reuse_addr(flow->fd, enabled);
+  }
+}
+
 [[nodiscard]] static int set_socket_transparent(int fd, sa_family_t family) {
 #ifdef __linux__
   const int one = 1;
@@ -1257,11 +1240,11 @@ static void set_reuse_addr(int fd, int enabled) {
       (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
 #endif
       /* No REUSEADDR: each upstream socket must own its reply tuple. The one
-       * exception is a transparent client's second flow, which binds the same
-       * client address as the first. Both are connected, to different backends,
+       * exception is a transparent client's further flows, which bind the same
+       * client address as the first. All are connected, to different backends,
        * so replies stay apart, and the option is set only during this bind:
        * a conflict with any other socket is still an error. */
-      const qsr_flow_t *shared = transparent ? qsr_flow_table_get(flows, client, client_len) : nullptr;
+      const qsr_flow_t *siblings = transparent ? qsr_flow_table_get(flows, client, client_len) : nullptr;
       struct sockaddr_storage local = {0};
       socklen_t local_len = family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
       if (transparent) {
@@ -1275,15 +1258,15 @@ static void set_reuse_addr(int fd, int enabled) {
       } else {
         local.ss_family = family;
       }
-      if (shared != nullptr) {
-        set_reuse_addr(shared->fd, 1);
+      if (siblings != nullptr) {
+        set_flows_reuse_addr(flows, siblings, 1);
         set_reuse_addr(fd, 1);
       }
       const bool opened = bind(fd, (const struct sockaddr *)&local, local_len) == 0 &&
                           connect(fd, (const struct sockaddr *)backend, backend_len) == 0;
       const int saved = errno;
-      if (shared != nullptr) {
-        set_reuse_addr(shared->fd, 0);
+      if (siblings != nullptr) {
+        set_flows_reuse_addr(flows, siblings, 0);
         set_reuse_addr(fd, 0);
       }
       if (!opened) {
@@ -1345,10 +1328,7 @@ static void transparent_report_failure(qsr_dataplane_t *dp, int error, time_t no
  * connected socket gives this client a router source port of its own toward the
  * backend, which is what makes concurrent QUIC connections to one backend demux
  * exactly on the return path (the fd identifies the client; no CID inspection
- * needed). A tuple that already has a flow to another backend keeps it: the new
- * one becomes its sibling (see qsr/flow_table.h).
- * ponytail: two backends per client tuple, a third replaces the sibling.
- * Supporting more needs a list of flows instead of one sibling.
+ * needed). Flows of the same client to other backends stay (see qsr/flow_table.h).
  */
 [[nodiscard]] static qsr_flow_t *flow_acquire(qsr_dataplane_t *dp, const struct sockaddr_storage *client,
                                               socklen_t client_len, const struct sockaddr_storage *backend,
@@ -1359,10 +1339,6 @@ static void transparent_report_failure(qsr_dataplane_t *dp, int error, time_t no
   qsr_flow_t *flow = qsr_flow_table_get_backend(flows, client, client_len, backend, backend_len);
   if (flow != nullptr) {
     return flow;
-  }
-  const qsr_flow_t *primary = qsr_flow_table_get(flows, client, client_len);
-  if (primary != nullptr && primary->sibling != 0U) {
-    qsr_flow_table_remove(flows, qsr_flow_table_slot(flows, primary->sibling - 1U));
   }
   const int fd = flow_socket_open(flows, backend, backend_len, dp->runtime->config.fwmark,
                                   dp->runtime->config.transparent, client, client_len);
@@ -1390,9 +1366,6 @@ static void transparent_report_failure(qsr_dataplane_t *dp, int error, time_t no
     return nullptr;
   }
 #endif
-  if (flow->sibling == 0U) {
-    put_tuple_alias(dp->runtime, flow, now);
-  }
   if (log_connections) {
     conn_log_open(dp, flow);
   }
@@ -1406,102 +1379,115 @@ static void transparent_report_failure(qsr_dataplane_t *dp, int error, time_t no
  * is one calendar second, so a burst across the boundary can reach twice the
  * limit. Exact limits need a keyed table with token buckets.
  */
-[[nodiscard]] static bool source_over_limit(qsr_dataplane_t *dp, const struct sockaddr_storage *source, time_t now) {
+[[nodiscard]] static bool source_over_limit(const qsr_dataplane_t *dp, qsr_source_bucket_t *bucket, time_t now) {
   const size_t limit = dp->runtime->config.max_initials_per_source;
-  if (limit == 0U) {
-    return false;
-  }
-  const uint8_t *prefix = (const uint8_t *)&((const struct sockaddr_in *)source)->sin_addr;
-  size_t prefix_len = 3U; /* IPv4 /24 */
-  if (source->ss_family == AF_INET6) {
-    const struct in6_addr *addr = &((const struct sockaddr_in6 *)source)->sin6_addr;
-    const bool mapped = IN6_IS_ADDR_V4MAPPED(addr);
-    prefix = mapped ? &addr->s6_addr[12] : addr->s6_addr;
-    prefix_len = mapped ? 3U : 8U; /* IPv6 /64 */
-  }
-  qsr_source_bucket_t *bucket = &dp->source_buckets[qsr_hash_bytes(prefix, prefix_len) % QSR_SOURCE_BUCKETS];
   if (bucket->second != now) {
-    *bucket = (qsr_source_bucket_t){.second = now};
+    bucket->second = now;
+    bucket->packets = 0U;
   }
   bucket->packets++;
-  return bucket->packets > limit;
+  return limit != 0U && bucket->packets > limit;
+}
+
+/* Space packets `interval_ns` apart on average, allowing a short burst. `next_ns` is when the next one is due. */
+[[nodiscard]] static bool take_initial_slot(uint64_t *next_ns, uint64_t now_ns, uint64_t interval_ns) {
+  const uint64_t due = *next_ns > now_ns ? *next_ns : now_ns;
+  if (due - now_ns > QSR_INITIAL_BURST_NANOSECONDS) {
+    return false;
+  }
+  *next_ns = due + interval_ns;
+  return true;
+}
+
+/*
+ * Limit the packets that cost a decryption or can open a flow. The total limit
+ * keeps CPU time free for established connections when a flood comes from many
+ * networks. Half of it is reserved for familiar networks, which completed a
+ * handshake recently, so their clients can still connect during such a flood.
+ */
+[[nodiscard]] static bool admit_new_connection(qsr_dataplane_t *dp, const struct sockaddr_storage *source, time_t now) {
+  const uint64_t hash = source_prefix_hash(source);
+  qsr_source_bucket_t *bucket = &dp->source_buckets[hash % QSR_SOURCE_BUCKETS];
+  if (source_over_limit(dp, bucket, now)) {
+    dp->metrics.rate_limited++;
+    return false;
+  }
+  const size_t limit = dp->runtime->config.max_initials;
+  if (limit == 0U) {
+    return true;
+  }
+  struct timespec ts = {0};
+  (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+  const uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000U + (uint64_t)ts.tv_nsec;
+  const uint64_t interval_ns = 1000000000U / limit;
+  const bool familiar = bucket->familiar_hash == hash && now - bucket->familiar_at < QSR_FAMILIAR_SECONDS;
+  if ((!familiar && !take_initial_slot(&dp->next_unfamiliar_initial_ns, now_ns, 2U * interval_ns)) ||
+      !take_initial_slot(&dp->next_initial_ns, now_ns, interval_ns)) {
+    dp->metrics.overload_drops++;
+    return false;
+  }
+  return true;
 }
 
 /* Hand a client datagram to its flow. */
 static void forward_to_backend(qsr_dataplane_t *dp, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
                                time_t now) {
-  flow_client_activity(dp, flow, packet, packet_len, now);
+  flow->last_seen = now;
+  flow->local_addr = dp->local_addr;
+  flow->local_ifindex = dp->local_ifindex;
+  flow_check_validated(dp, flow, packet, packet_len, now);
   sender_enqueue(&dp->sender, flow->fd, packet, packet_len, nullptr, 0);
 }
 
-/* Open the flow for a routed ClientHello, learn its CIDs, and forward every datagram it arrived in. */
-static void open_connection(qsr_dataplane_t *dp, const uint8_t *packet, size_t packet_len,
-                            const struct sockaddr_storage *source, socklen_t source_len,
-                            const struct sockaddr_storage *backend, socklen_t backend_len,
-                            const qsr_session_key_t *cid_key, const qsr_pending_initial_t *pending_entry,
-                            const char *sni, time_t now) {
-  qsr_flow_t *flow = flow_acquire(dp, source, source_len, backend, backend_len, now, sni, pending_entry->scid,
-                                  pending_entry->scid_len);
-  if (flow == nullptr) {
-    QSR_PACKET_DEBUG("drop_no_flow", packet, packet_len, source, source_len, backend, backend_len, false, 0);
+/*
+ * Forward a packet with an unknown CID from a client that has flows. With one
+ * flow that is where it goes. With several, the client uses a CID that it got
+ * in an encrypted frame, and only the backends can tell whose it is: each gets a
+ * copy, and the wrong ones discard it (RFC 9000 5.2). Guessing one backend
+ * instead would break the connection when wrong, and would let a spoofed Initial
+ * redirect it. Copies do not keep a flow alive, only its backend's replies do.
+ * ponytail: a finished connection's backend may answer copies with stateless
+ * resets, and so keep getting them while the client stays busy. QUIC-LB CIDs
+ * avoid copies altogether.
+ */
+static void forward_to_all(qsr_dataplane_t *dp, qsr_flow_t *flow, const uint8_t *packet, size_t packet_len,
+                           time_t now) {
+  if (flow->next == 0U) {
+    forward_to_backend(dp, flow, packet, packet_len, now);
     return;
   }
-  put_alias(dp->runtime, cid_key, flow, now);
-  learn_client_long_header_cids(dp->runtime, flow, packet, packet_len, now);
-  /* The entry includes the triggering datagram, which route_initial_datagram appended. */
-  for (size_t i = 0U; i < pending_entry->packet_count; i++) {
-    QSR_PACKET_DEBUG("fresh_sni", pending_entry->packets[i], pending_entry->packet_lens[i], source, source_len, backend,
-                     backend_len, false, 0);
-    forward_to_backend(dp, flow, pending_entry->packets[i], pending_entry->packet_lens[i], now);
+  for (; flow != nullptr; flow = qsr_flow_table_next(&dp->runtime->flows, flow)) {
+    flow_check_validated(dp, flow, packet, packet_len, now);
+    sender_enqueue(&dp->sender, flow->fd, packet, packet_len, nullptr, 0);
+    dp->metrics.copies += flow->next != 0U ? 1U : 0U;
   }
-  /* The enqueued payloads point into the pending entry; flush before the
-   * entry is zeroed. Fresh-connection rate, so the early flush is cheap. */
-  sender_flush(&dp->sender);
-  pending_initial_remove(dp->pending_initials, pending_entry);
 }
 
-/*
- * Find the backend of a packet that continues a connection, from the state
- * learned about its CIDs and tuple. Handles everything except the flow whose
- * backend chose the packet's CID, which the caller already tried.
- */
-[[nodiscard]] static const qsr_session_t *lookup_learned_session(const qsr_runtime_t *runtime, const uint8_t *packet,
-                                                                 size_t packet_len, const qsr_quic_initial_t *initial,
-                                                                 const struct sockaddr_storage *source,
-                                                                 socklen_t source_len) {
-  const qsr_session_table_t *sessions = &runtime->sessions;
-  if (initial != nullptr) {
-    /*
-     * Never by tuple: a client port reused for a new connection would follow
-     * the old one. Retransmissions of an already-routed Initial match the
-     * DCID+SCID pair; post-Retry Initials (DCID = the backend's Retry SCID)
-     * match the DCID.
-     */
-    const qsr_session_key_t pair_key =
-        qsr_session_cid_key(initial->dcid, initial->dcid_len, initial->scid, initial->scid_len);
-    const qsr_session_t *session = qsr_session_table_get(sessions, &pair_key);
-    return session != nullptr ? session : lookup_long_header_request_dcid(&runtime->config, sessions, initial);
+/* Open the flow for a routed ClientHello and forward every datagram it arrived in. */
+static void open_connection(qsr_dataplane_t *dp, const uint8_t *packet, size_t packet_len,
+                            const qsr_quic_initial_t *initial, const struct sockaddr_storage *source,
+                            socklen_t source_len, const qsr_client_hello_t *hello, time_t now) {
+  qsr_flow_t *flow = flow_acquire(dp, source, source_len, &hello->backend, hello->backend_len, now, hello->sni.name,
+                                  initial->scid, initial->scid_len);
+  if (flow == nullptr) {
+    QSR_PACKET_DEBUG("drop_no_flow", packet, packet_len, source, source_len, &hello->backend, hello->backend_len,
+                     false, 0);
+    return;
   }
-  /* The flow is gone, but its tuple may still be known. */
-  const qsr_session_key_t tuple_key = qsr_session_tuple_key(source, source_len);
-  const qsr_session_t *session = qsr_session_table_get(sessions, &tuple_key);
-  if (session == nullptr) {
-    /* NAT rebinding: the DCID is a server CID learned from the backend's long headers. */
-    session = lookup_short_header_cid(sessions, packet, packet_len);
+  flow->client_dcid.len = (uint8_t)initial->dcid_len;
+  memcpy(flow->client_dcid.bytes, initial->dcid, initial->dcid_len);
+  for (size_t i = 0U; i < hello->earlier_count; i++) {
+    forward_to_backend(dp, flow, hello->earlier[i]->packet, hello->earlier[i]->packet_len, now);
   }
-  if (session == nullptr) {
-    /*
-     * A rebound Handshake or 0-RTT packet. Only honour aliases that point at a
-     * configured backend; anything else would bounce a client's bytes toward
-     * another client.
-     */
-    session = lookup_long_header_dcid(sessions, packet, packet_len);
-    if (session != nullptr && !qsr_route_table_has_backend(&runtime->config.routes, &session->backend_addr,
-                                                           session->backend_addr_len)) {
-      session = nullptr;
+  QSR_PACKET_DEBUG("fresh_sni", packet, packet_len, source, source_len, &hello->backend, hello->backend_len, false, 0);
+  forward_to_backend(dp, flow, packet, packet_len, now);
+  if (hello->earlier_count > 0U) {
+    /* The queue borrows the stored datagrams, so send them before their slots are reused. */
+    sender_flush(&dp->sender);
+    for (size_t i = 0U; i < hello->earlier_count; i++) {
+      hello->earlier[i]->sequence = 0U;
     }
   }
-  return session;
 }
 
 /*
@@ -1520,17 +1506,20 @@ static void handle_client_packet(qsr_dataplane_t *dp, const uint8_t *packet, siz
 
   /*
    * Fast path: established short-header (1-RTT) traffic, the overwhelming
-   * majority of packets on a busy router. The flow already pins this client
-   * tuple to its backend, so the flow lookup is the only hash probe on this
-   * path. Long-header packets fall through: Initials must run the
-   * port-reuse-safe classification, and other long headers want CID learning.
-   * With QUIC-LB, the CID decides before any tuple state so active migration
-   * keeps working (see docs/quic-lb.md).
+   * majority of packets on a busy router. The client tuple has one flow, so the
+   * flow lookup is the only hash probe on this path. Where a client moved to a
+   * new address, more of its connections may follow, so there the CID is checked
+   * first. With QUIC-LB it always is, so that active migration works (see
+   * docs/quic-lb.md).
    */
-  qsr_flow_t *flow = select_client_flow(&dp->runtime->flows, source, source_len, packet, packet_len);
-  if (flow != nullptr && !long_header && !runtime_config->quic_lb.enabled) {
-    QSR_PACKET_DEBUG("flow_fast_path", packet, packet_len, source, source_len, &flow->backend_addr,
-                     flow->backend_addr_len, false, 0);
+  const qsr_flow_table_t *flows = &dp->runtime->flows;
+  qsr_flow_t *first = qsr_flow_table_get(flows, source, source_len);
+  const bool only_choice = first != nullptr && first->next == 0U && !first->moved && !long_header &&
+                           !runtime_config->quic_lb.enabled;
+  qsr_flow_t *flow = only_choice ? first : flow_of_dcid(flows, first, packet, packet_len);
+  if (flow != nullptr) {
+    QSR_PACKET_DEBUG("flow", packet, packet_len, source, source_len, &flow->backend_addr, flow->backend_addr_len,
+                     false, 0);
     forward_to_backend(dp, flow, packet, packet_len, now);
     return;
   }
@@ -1539,7 +1528,6 @@ static void handle_client_packet(qsr_dataplane_t *dp, const uint8_t *packet, siz
   qsr_quic_initial_t initial;
   const qsr_status_t initial_status = qsr_quic_parse_initial(packet, packet_len, &initial);
   const bool is_initial = initial_status == QSR_OK;
-  const bool issued = flow != nullptr && flow_issued_dcid(flow, packet, packet_len);
 
   /*
    * QUIC-LB routing. Any server-issued CID decodes to the same server ID
@@ -1555,32 +1543,33 @@ static void handle_client_packet(qsr_dataplane_t *dp, const uint8_t *packet, siz
    */
   struct sockaddr_storage backend;
   socklen_t backend_len = 0U;
-  const bool decoded =
-      !issued && lookup_quic_lb_cid(runtime_config, packet, packet_len, source, &backend, &backend_len);
+  const bool decoded = lookup_quic_lb_cid(runtime_config, packet, packet_len, source, &backend, &backend_len);
   bool known = decoded && !is_initial;
+  qsr_cid_t known_cid = {0};
   if (known) {
     QSR_SET_PACKET_DECISION("quic_lb");
-  } else if (flow != nullptr && (issued || !is_initial)) {
-    known = true;
-    backend = flow->backend_addr;
-    backend_len = flow->backend_addr_len;
-    if (!issued && flow->sibling != 0U) {
-      /* 0-RTT carries the client's own DCID, which was learned from its Initial. */
-      const qsr_session_t *session = lookup_long_header_dcid(&dp->runtime->sessions, packet, packet_len);
-      if (session != nullptr && qsr_flow_table_get_backend(&dp->runtime->flows, source, source_len,
-                                                           &session->backend_addr, session->backend_addr_len)) {
-        backend = session->backend_addr;
-        backend_len = session->backend_addr_len;
-      }
-    }
-    QSR_SET_PACKET_DECISION("flow");
   } else {
-    const qsr_session_t *session =
-        lookup_learned_session(dp->runtime, packet, packet_len, is_initial ? &initial : nullptr, source, source_len);
+    /* Another address of a known connection, or another connection of a client with several. */
+    const qsr_session_t *session = long_header ? lookup_long_header_dcid(&dp->runtime->sessions, packet, packet_len)
+                                               : lookup_short_header_cid(&dp->runtime->sessions, packet, packet_len);
+    if (session == nullptr && !is_initial) {
+      /* Never judge an Initial by its tuple: a client port reused for a new connection would follow the old one. */
+      if (first != nullptr) {
+        QSR_PACKET_DEBUG("tuple", packet, packet_len, source, source_len, &first->backend_addr,
+                         first->backend_addr_len, false, 0);
+        forward_to_all(dp, first, packet, packet_len, now);
+        return;
+      }
+      /* The flow was evicted, but its tuple is still known. */
+      const qsr_session_key_t tuple_key = qsr_session_tuple_key(source, source_len);
+      session = qsr_session_table_get(&dp->runtime->sessions, &tuple_key);
+    }
     if (session != nullptr) {
       known = true;
       backend = session->backend_addr;
       backend_len = session->backend_addr_len;
+      known_cid.len = (uint8_t)session->key.dcid_len; /* 0 when it was found by tuple */
+      memcpy(known_cid.bytes, session->key.dcid, session->key.dcid_len);
       QSR_SET_PACKET_DECISION("learned");
     }
   }
@@ -1609,31 +1598,23 @@ static void handle_client_packet(qsr_dataplane_t *dp, const uint8_t *packet, siz
     return;
   }
   /*
-   * Everything that costs a decryption or can open a flow counts. That includes
-   * packets with a known CID: one captured Initial can be replayed from any
-   * number of spoofed addresses.
+   * A known CID does not exempt a packet that needs a new flow: one captured
+   * packet can be replayed from any number of spoofed addresses.
    */
-  if ((!known || flow == nullptr || (is_initial && !issued)) && source_over_limit(dp, source, now)) {
-    dp->metrics.rate_limited++;
+  flow = known ? qsr_flow_table_get_backend(flows, source, source_len, &backend, backend_len) : nullptr;
+  if (flow == nullptr && !admit_new_connection(dp, source, now)) {
     return;
   }
   if (!known) {
-    struct sockaddr_storage sni_backend;
-    socklen_t sni_backend_len = 0U;
-    qsr_session_key_t cid_key;
-    qsr_pending_initial_t *pending_entry = nullptr;
-    qsr_sni_t sni;
-    sni.name[0] = '\0';
+    qsr_client_hello_t hello;
     const qsr_status_t status =
-        route_initial_datagram(runtime_config, dp->pending_initials, packet, packet_len, &initial, source, source_len,
-                               now, &sni_backend, &sni_backend_len, &cid_key, &pending_entry, &sni);
+        route_initial_datagram(dp, packet, packet_len, &initial, source, source_len, now, &hello);
     if (status == QSR_OK && g_drain) {
       dp->metrics.draining++;
       return;
     }
     if (status == QSR_OK) {
-      open_connection(dp, packet, packet_len, source, source_len, &sni_backend, sni_backend_len, &cid_key,
-                      pending_entry, sni.name, now);
+      open_connection(dp, packet, packet_len, &initial, source, source_len, &hello, now);
       return;
     }
     if (status == QSR_ERR_NOT_FOUND) {
@@ -1648,16 +1629,18 @@ static void handle_client_packet(qsr_dataplane_t *dp, const uint8_t *packet, siz
     /* It does not decrypt with its own DCID: a later Initial, sent to the server's CID. */
   }
 
-  flow = flow_acquire(dp, source, source_len, &backend, backend_len, now, nullptr, nullptr, 0U);
   if (flow == nullptr) {
-    QSR_PACKET_DEBUG("drop_no_flow", packet, packet_len, source, source_len, &backend, backend_len, false, 0);
-    return;
+    flow = flow_acquire(dp, source, source_len, &backend, backend_len, now, nullptr, nullptr, 0U);
+    if (flow == nullptr) {
+      QSR_PACKET_DEBUG("drop_no_flow", packet, packet_len, source, source_len, &backend, backend_len, false, 0);
+      return;
+    }
+    flow->moved = true;
+    if (known_cid.len > 0U) {
+      flow->server_cids[0] = known_cid;
+      flow->server_cid_count = 1U;
+    }
   }
-  /*
-   * Learning is cheap and idempotent: re-running here picks up CID rotations
-   * on coalesced Initial+Handshake datagrams.
-   */
-  learn_client_long_header_cids(dp->runtime, flow, packet, packet_len, now);
   QSR_PACKET_DEBUG(QSR_PACKET_DECISION, packet, packet_len, source, source_len, &backend, backend_len, false, 0);
   forward_to_backend(dp, flow, packet, packet_len, now);
 }
@@ -1676,7 +1659,7 @@ static void handle_backend_packet(qsr_dataplane_t *dp, qsr_flow_t *flow, const u
     /* Until then only the client keeps the flow alive: a backend retransmits to spoofed addresses too. */
     flow->last_seen = now;
   }
-  learn_backend_scid(dp->runtime, flow, packet, packet_len, now);
+  learn_backend_cid(dp->runtime, flow, packet, packet_len, now);
   QSR_PACKET_DEBUG("backend_flow", packet, packet_len, source, source_len, &flow->client_addr, flow->client_addr_len,
                    true, 0);
 #ifndef QSR_ENABLE_PACKET_DEBUG
@@ -1702,7 +1685,6 @@ static void run_expiry_sweeps(qsr_dataplane_t *dp, time_t now) {
                                              session_expire_scan_budget(&runtime->sessions),
                                              qsr_runtime_session_keepalive, &keepalive_ctx);
   (void)qsr_flow_table_expire_incremental(&runtime->flows, now, flow_expire_scan_budget(&runtime->flows));
-  pending_initial_expire(dp->pending_initials, now);
 }
 
 /* Refresh the values that live outside the counters. */
@@ -2041,11 +2023,11 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
     return QSR_ERR_INVALID;
   }
 
-  qsr_pending_initial_table_t *pending_initials = calloc(1U, sizeof(*pending_initials));
+  qsr_pending_table_t *pending = calloc(1U, sizeof(*pending)); /* Mostly untouched, so mostly not resident. */
   qsr_source_bucket_t *source_buckets = calloc(QSR_SOURCE_BUCKETS, sizeof(*source_buckets));
-  if (pending_initials == nullptr || source_buckets == nullptr) {
+  if (pending == nullptr || source_buckets == nullptr) {
     free(source_buckets);
-    free(pending_initials);
+    free(pending);
     (void)close(fd);
     qsr_runtime_free(&runtime);
     return QSR_ERR_FULL;
@@ -2053,7 +2035,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
 
   qsr_dataplane_t dp = {
       .runtime = &runtime,
-      .pending_initials = pending_initials,
+      .pending = pending,
       .source_buckets = source_buckets,
       .main_fd = fd,
       .epoll_fd = -1,
@@ -2077,7 +2059,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
   int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
   if (epoll_fd < 0) {
     free(source_buckets);
-    free(pending_initials);
+    free(pending);
     (void)close(fd);
     qsr_runtime_free(&runtime);
     return QSR_ERR_INVALID;
@@ -2087,7 +2069,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
   if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event) < 0) {
     (void)close(epoll_fd);
     free(source_buckets);
-    free(pending_initials);
+    free(pending);
     (void)close(fd);
     qsr_runtime_free(&runtime);
     return QSR_ERR_INVALID;
@@ -2120,7 +2102,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
       }
       (void)close(epoll_fd);
       free(source_buckets);
-      free(pending_initials);
+      free(pending);
       (void)close(fd);
       qsr_runtime_free(&runtime);
       return QSR_ERR_INVALID;
@@ -2144,7 +2126,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
   if (recv_batch_init(&batch) != QSR_OK) {
     (void)close(epoll_fd);
     free(source_buckets);
-    free(pending_initials);
+    free(pending);
     (void)close(fd);
     qsr_runtime_free(&runtime);
     return QSR_ERR_FULL;
@@ -2217,7 +2199,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
     free(pfd_slots);
     free(pfds);
     free(source_buckets);
-    free(pending_initials);
+    free(pending);
     (void)close(fd);
     qsr_runtime_free(&runtime);
     return QSR_ERR_FULL;
@@ -2318,7 +2300,7 @@ qsr_status_t qsr_udp_run(const qsr_config_t *config, const char *config_path) {
     }
   }
   free(source_buckets);
-  free(pending_initials);
+  free(pending);
   qsr_runtime_free(&runtime);
   connection_log_stop(&dp);
   (void)close(fd);

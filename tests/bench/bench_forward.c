@@ -64,7 +64,7 @@ static void start_router(const char *binary, char *config_path, const struct soc
   FILE *config = fdopen(mkstemp(config_path), "w");
   if (config == nullptr ||
       fprintf(config,
-              "listen: {udp: '127.0.0.1:%u'}\nsessions: {maxInitialsPerSource: 0}\n"
+              "listen: {udp: '127.0.0.1:%u'}\nsessions: {maxInitials: 0, maxInitialsPerSource: 0}\n"
               "routes: {rvr-a.flightdeck.test: {host: 127.0.0.1, port: %u}}\n",
               ntohs(listener->sin_port), ntohs(backend->sin_port)) < 0 ||
       fclose(config) != 0) {
