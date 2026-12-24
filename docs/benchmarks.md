@@ -81,7 +81,10 @@ A router on loopback, pinned to one core of the same VM, receives one valid
 Initial over and over from random addresses in 45,000 /24 networks, while 20
 established connections send pings, move to a new address, and new clients
 connect without retrying. "Before" is the version with only the per-source limit.
-Both ran back to back while the laptop was throttled to about half its speed.
+Both ran back to back while the laptop was throttled to about half its speed,
+"after" with `sessions.maxInitials: 5000`. With the default of 10000, the same
+throttled machine answered all 1,440 pings at 50,000/s and 695 of 700 at
+200,000/s, at 90-95% CPU, and evicted 4,000-7,000 flows.
 
 | | 50,000/s before | 50,000/s after | 200,000/s before | 200,000/s after |
 | --- | ---: | ---: | ---: | ---: |

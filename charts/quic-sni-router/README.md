@@ -299,7 +299,7 @@ Highlights:
 | `config.routes` | `{}` | Map of SNI to `{host, port}`. Empty is valid but causes every Initial to be dropped. |
 | `config.sessions.maxSessions` | `250000` | Session table size; flow capacity is a quarter of it. Lower it together with `resources.limits.memory`. |
 | `config.sessions.maxInitialsPerSource` | `2000` | New-connection packets per second per IPv4 /24 or IPv6 /64; `0` disables. With `externalTrafficPolicy: Cluster` clients share node addresses and therefore budgets: raise it for busy sites. |
-| `config.sessions.maxInitials` | `5000` | New-connection packets per second from all sources together; `0` disables. Protects established connections during a flood. |
+| `config.sessions.maxInitials` | `10000` | New-connection packets per second from all sources together; `0` disables. Protects established connections during a flood; lower it if the router runs out of CPU then. |
 | `config.metrics.listen` | `":9090"` | HTTP `/metrics` and `/healthz` on the pod, not on the Service. Empty disables it and the default probes. |
 | `existingSecret` | `""` | Existing Secret containing complete `router.yaml`; overrides ConfigMap settings. Required for confidential CID configuration. |
 | `config.listen.fwmark` | `0` | Linux socket mark on all QSR UDP sockets; nonzero requires a capability and matching policy rules. Restart required. |

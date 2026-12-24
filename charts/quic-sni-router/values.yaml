@@ -50,7 +50,7 @@ config:
     maxInitialsPerSource: 2000
     # The same for all sources together, which protects established connections
     # during a flood. Half is reserved for recently seen networks. 0 disables.
-    maxInitials: 5000
+    maxInitials: 10000
   metrics:
     # HTTP endpoint inside the pod: /metrics (Prometheus) and /healthz. It is not
     # exposed by the Service. The default liveness and readiness probes use it;

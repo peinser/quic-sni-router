@@ -20,7 +20,7 @@
  *   sessions:
  *     idleTimeout: 60s   # optional "s" suffix
  *     maxSessions: 250000
- *     maxInitials: 5000 # per second, over all sources; 0 disables
+ *     maxInitials: 10000 # per second, over all sources; 0 disables
  *     maxInitialsPerSource: 2000 # per second, per IPv4 /24 or IPv6 /64; 0 disables
  *   metrics:
  *     listen: ":9090"    # Linux HTTP endpoint; optional, restart required
